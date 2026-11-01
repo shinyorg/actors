@@ -153,12 +153,14 @@ public class StateFeatureTests : IDisposable
         Directory.CreateDirectory(dir);
         var db = $"Data Source={Path.Combine(dir, "app.db")}";
 
-        var (first, _, _) = Create(o => o.UseDocumentDb(new Shiny.DocumentDb.Sqlite.SqliteDatabaseProvider(db)));
+        using var firstStore = Shiny.Actors.DocumentDb.ActorDocumentStore.Create(new Shiny.DocumentDb.Sqlite.SqliteDatabaseProvider(db));
+        using var secondStore = Shiny.Actors.DocumentDb.ActorDocumentStore.Create(new Shiny.DocumentDb.Sqlite.SqliteDatabaseProvider(db));
+        var (first, _, _) = Create(o => o.UseDocumentDb(firstStore));
         await first.Get<ILedger>("db").Add(7);
         await first.Get<IAlarm>("db").Set("later", TimeSpan.FromHours(1), null);
         await first.DisposeAsync();
 
-        var (second, _, _) = Create(o => o.UseDocumentDb(new Shiny.DocumentDb.Sqlite.SqliteDatabaseProvider(db)));
+        var (second, _, _) = Create(o => o.UseDocumentDb(secondStore));
         Assert.Equal(7, await second.Get<ILedger>("db").Total());
         Assert.Equal(["later"], await second.Get<IAlarm>("db").Reminders());
     }

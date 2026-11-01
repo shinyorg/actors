@@ -23,22 +23,46 @@ public sealed class ActorDispatcher(ActorSystem system, bool includeExceptionDet
 
 
     /// <param name="requestContext">The caller's <see cref="ActorRequestContext"/>, carried across the wire.</param>
+    /// <param name="callChain">The caller's <see cref="ActorWire.CallChainHeader"/>, so a call that cycles back through other processes fails with 409 instead of hanging.</param>
     public async ValueTask<ActorInvocationResult> InvokeAsync(
         ActorContract contract,
         string actorId,
         string methodKey,
         ReadOnlyMemory<byte> arguments,
         CancellationToken cancellationToken,
-        IReadOnlyDictionary<string, string>? requestContext = null
+        IReadOnlyDictionary<string, string>? requestContext = null,
+        string? callChain = null
     )
     {
         if (!contract.Methods.TryGetValue(methodKey, out var method))
             return ActorInvocationResult.Failure(404, "MethodNotFound", $"'{contract.Name}' has no method '{methodKey}'.");
 
+        ActorRegistration registration;
         try
         {
-            var args = ActorWire.ReadArguments(method, arguments);
-            var registration = system.GetRegistration(contract.InterfaceType);
+            registration = system.GetRegistration(contract.InterfaceType);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // exposed, but nothing here implements it - as unreachable as an actor that is not exposed. Several
+            // implementations is a server misconfiguration, though, not the caller's problem.
+            return ActorRegistry.FindByInterface(contract.InterfaceType, out _) is null
+                ? ActorInvocationResult.Failure(404, "ActorNotImplemented", $"Nothing implements '{contract.Name}' here.")
+                : this.Failed(ex);
+        }
+
+        object?[] args;
+        try
+        {
+            args = ActorWire.ReadArguments(method, arguments);
+        }
+        catch (RemoteActorException ex)
+        {
+            return ActorInvocationResult.Failure(ex.StatusCode, ex.Error, ex.Message);
+        }
+
+        try
+        {
             ActorRequestContext.Restore(requestContext); // captured by the item below
 
             if (method.OneWay)
@@ -48,7 +72,7 @@ public sealed class ActorDispatcher(ActorSystem system, bool includeExceptionDet
                 return new(202, null);
             }
 
-            var ask = new AskItem<object, object?>((actor, ct) => method.InvokeAsync(actor, args, ct), cancellationToken, null) { Method = method, Arguments = args };
+            var ask = new AskItem<object, object?>((actor, ct) => method.InvokeAsync(actor, args, ct), cancellationToken, CallChain.Decode(callChain)) { Method = method, Arguments = args };
             await system.PostAsync(registration, actorId, ask, cancellationToken).ConfigureAwait(false);
             var result = await ask.Task.ConfigureAwait(false);
 
@@ -56,9 +80,18 @@ public sealed class ActorDispatcher(ActorSystem system, bool includeExceptionDet
                 ? new(204, null)
                 : new(200, JsonSerializer.SerializeToUtf8Bytes(result, ActorJson.GetTypeInfo(method.ReturnType)));
         }
+        catch (RemoteActorException ex) when (ex is { FromRemote: true, StatusCode: 409, Error: "Deadlock" })
+        {
+            return ActorInvocationResult.Failure(409, "Deadlock", ex.Message); // the cycle runs through this call too
+        }
+        catch (RemoteActorException ex) when (ex.FromRemote)
+        {
+            // a server the actor called failed - not this call's actor or arguments
+            return ActorInvocationResult.Failure(502, "RemoteCallFailed", $"A remote call made by the actor failed with {ex.StatusCode} {ex.Error}: {ex.Message}");
+        }
         catch (RemoteActorException ex)
         {
-            return ActorInvocationResult.Failure(ex.StatusCode, ex.Error, ex.Message);
+            return ActorInvocationResult.Failure(ex.StatusCode, ex.Error, ex.Message); // thrown on purpose to set the status
         }
         catch (ActorDeadlockException ex)
         {
@@ -68,13 +101,26 @@ public sealed class ActorDispatcher(ActorSystem system, bool includeExceptionDet
         {
             return ActorInvocationResult.Failure(499, "Cancelled", "The caller went away.");
         }
+        catch (UnauthorizedAccessException ex)
+        {
+            // a call filter refusing the call: whoever the caller is, they may not do this - 403, not 401, since
+            // authenticating again would not change the answer
+            return ActorInvocationResult.Failure(403, "Forbidden", includeExceptionDetails ? ex.Message : "The call was refused.");
+        }
+        catch (TimeoutException ex)
+        {
+            return ActorInvocationResult.Failure(504, "Timeout", includeExceptionDetails ? ex.Message : "The actor did not answer in time.");
+        }
         catch (Exception ex)
         {
-            return includeExceptionDetails
-                ? ActorInvocationResult.Failure(500, ex.GetType().FullName ?? ex.GetType().Name, ex.Message)
-                : ActorInvocationResult.Failure(500, "ActorFailed", "The actor failed to handle the call.");
+            return this.Failed(ex);
         }
     }
+
+
+    ActorInvocationResult Failed(Exception ex) => includeExceptionDetails
+        ? ActorInvocationResult.Failure(500, ex.GetType().FullName ?? ex.GetType().Name, ex.Message)
+        : ActorInvocationResult.Failure(500, "ActorFailed", "The actor failed to handle the call.");
 }
 
 
@@ -101,16 +147,21 @@ public sealed class ActorStreamEndpoint
         typeof(T),
         (system, key, json, ct) =>
         {
-            T item;
+            T? item;
             try
             {
-                item = JsonSerializer.Deserialize(json.Span, ActorJson.GetTypeInfo<T>())!;
+                item = json.IsEmpty ? default : JsonSerializer.Deserialize(json.Span, ActorJson.GetTypeInfo<T>());
             }
-            catch (JsonException ex)
+            catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or FormatException)
             {
                 throw new RemoteActorException(400, "BadEvent", $"Bad '{typeof(T).Name}' event: {ex.Message}");
             }
-            return system.GetStream<T>(key).PublishAsync(item, ct);
+
+            // a null event only makes sense for a Nullable<T> stream - subscribers of anything else would not expect one
+            if (item is null && Nullable.GetUnderlyingType(typeof(T)) is null)
+                throw new RemoteActorException(400, "BadEvent", $"A '{typeof(T).Name}' event cannot be null.");
+
+            return system.GetStream<T>(key).PublishAsync(item!, ct);
         },
         (system, key, after, ct) => Serialize(
             after is { } from && system.IsDurableStream(typeof(T))

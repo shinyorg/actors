@@ -17,7 +17,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Shiny.Notifications" Version="5.8.1" />
+    <PackageReference Include="Shiny.Notifications" Version="6.5.2" />
   </ItemGroup>
 
   <ItemGroup>

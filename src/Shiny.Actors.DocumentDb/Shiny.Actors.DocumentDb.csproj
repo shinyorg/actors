@@ -10,7 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Shiny.DocumentDb" Version="14.0.0" />
+    <PackageReference Include="Shiny.DocumentDb" Version="14.1.0" />
   </ItemGroup>
 
   <ItemGroup>

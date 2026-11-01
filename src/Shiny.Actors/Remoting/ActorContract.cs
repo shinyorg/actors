@@ -55,7 +55,8 @@ public sealed class ActorMethod(
     Type[] parameterTypes,
     Type? returnType,
     ActorMethodFlags flags,
-    Func<object, object?[], CancellationToken, ValueTask<object?>> invoke
+    Func<object, object?[], CancellationToken, ValueTask<object?>> invoke,
+    bool[]? parameterAcceptsNull = null
 )
 {
     /// <summary>The contract this method belongs to - set when the contract is built.</summary>
@@ -74,6 +75,15 @@ public sealed class ActorMethod(
     public Type? ReturnType => returnType;
 
     public bool OneWay => (flags & ActorMethodFlags.OneWay) != 0;
+
+    /// <summary>
+    /// Whether the parameter at <paramref name="index"/> may be null: nullable value types and nullable (or unannotated)
+    /// reference types may; a non-nullable one is refused at the wire rather than handed to the actor.
+    /// </summary>
+    public bool AcceptsNull(int index)
+        => parameterAcceptsNull is { } flags && index < flags.Length
+            ? flags[index]
+            : !parameterTypes[index].IsValueType || Nullable.GetUnderlyingType(parameterTypes[index]) is not null;
 
     /// <summary>Calls the method on an actor instance with already-deserialized arguments.</summary>
     public ValueTask<object?> InvokeAsync(object actor, object?[] arguments, CancellationToken cancellationToken)

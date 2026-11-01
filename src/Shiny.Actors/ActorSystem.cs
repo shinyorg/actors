@@ -28,6 +28,7 @@ public sealed class ActorSystem : IActorSystem, IAsyncDisposable
     readonly ConcurrentDictionary<(Type, string), WorkerPool> workers = new();
     readonly ConcurrentDictionary<Type, ActorRegistration> resolved = new();
     readonly ConcurrentDictionary<Type, ActorRegistration[]> implicitConsumers = new();
+    readonly ConcurrentDictionary<ActorKey, ActivationFailure> failures = new();
     readonly Dictionary<Type, ActorRegistration> explicitActors = [];
     readonly CancellationTokenSource shutdown = new();
     readonly IActorStateProvider defaultStateProvider;
@@ -52,6 +53,10 @@ public sealed class ActorSystem : IActorSystem, IAsyncDisposable
         this.CallFilters = [
             .. this.Options.CallFilters,
             .. (this.Services.GetService(typeof(IEnumerable<IActorCallFilter>)) as IEnumerable<IActorCallFilter> ?? [])
+        ];
+        this.DeadLetterObservers = [
+            .. this.Options.DeadLetterObservers,
+            .. (this.Services.GetService(typeof(IEnumerable<IActorDeadLetterObserver>)) as IEnumerable<IActorDeadLetterObserver> ?? [])
         ];
         this.reminders = new ActorReminderService(
             this,
@@ -89,6 +94,7 @@ public sealed class ActorSystem : IActorSystem, IAsyncDisposable
     internal CancellationToken ShutdownToken => this.shutdown.Token;
     internal ActorReminderService Reminders => this.reminders;
     internal IActorCallFilter[] CallFilters { get; }
+    internal IActorDeadLetterObserver[] DeadLetterObservers { get; }
     internal IActorEventStore EventStore { get; }
     internal StateSchemas Schemas { get; }
 
@@ -186,8 +192,11 @@ public sealed class ActorSystem : IActorSystem, IAsyncDisposable
 
         if (Interlocked.Exchange(ref this.disposed, 1) == 0)
         {
+            // never disposed: a turn still finishing reads the token, and must see it cancelled rather than throw
             this.shutdown.Cancel();
-            this.shutdown.Dispose();
+
+            // calls that raced the first pass got in before the door closed - they must not leave actors behind
+            await this.DeactivateAllAsync().ConfigureAwait(false);
         }
     }
 
@@ -198,6 +207,16 @@ public sealed class ActorSystem : IActorSystem, IAsyncDisposable
         while (true)
         {
             this.ThrowIfDisposed();
+            if (!registration.IsStatelessWorker && this.failures.TryGetValue(key, out var failure) && this.TimeProvider.GetTimestamp() < failure.RetryAt)
+            {
+                var error = new InvalidOperationException($"Actor '{registration.Name}/{id}' failed to activate: {failure.Error.Message}", failure.Error);
+                if (item.IsOneWay)
+                {
+                    this.DeadLetter(registration, id, item, error); // nobody to throw to - and a publisher must reach the other consumers
+                    return;
+                }
+                throw error;
+            }
             var activation = registration.IsStatelessWorker
                 ? this.PickWorker(registration, id)
                 : this.activations.GetOrAdd(
@@ -246,6 +265,68 @@ public sealed class ActorSystem : IActorSystem, IAsyncDisposable
 
     internal bool IsActive(ActorRegistration registration, string id)
         => this.activations.ContainsKey(new ActorKey(registration, id));
+
+
+    /// <summary>
+    /// Puts <paramref name="successor"/> in <paramref name="activation"/>'s place in one step, so nothing can be posted
+    /// to the key in between - how calls set aside during a shutdown keep their place ahead of newer ones.
+    /// </summary>
+    internal bool TryReplace(ActorActivation activation, ActorActivation successor)
+        => this.activations.TryUpdate(activation.Key, successor, activation);
+
+
+    internal void ActivationFailed(ActorActivation activation, Exception error)
+    {
+        var backoff = this.Options.ActivationRetryBackoff;
+        if (backoff <= TimeSpan.Zero || activation.Registration.IsStatelessWorker)
+            return;
+
+        this.failures.AddOrUpdate(
+            activation.Key,
+            static (_, s) => new ActivationFailure(1, 0, s.Error), // the first failure is retried on the next call
+            static (_, previous, s) =>
+            {
+                var failures = previous.Count + 1;
+                var delay = s.Backoff * Math.Min(32, 1L << Math.Min(failures - 2, 5));
+                return new ActivationFailure(failures, s.Now + (long)(delay.TotalSeconds * s.Frequency), s.Error);
+            },
+            (Error: error, Backoff: backoff, Now: this.TimeProvider.GetTimestamp(), Frequency: this.TimeProvider.TimestampFrequency)
+        );
+    }
+
+
+    internal void ActivationSucceeded(ActorActivation activation)
+    {
+        if (!this.failures.IsEmpty)
+            this.failures.TryRemove(activation.Key, out _);
+    }
+
+
+    /// <summary>Hands one-way work nobody is waiting on to the dead-letter observers, off the caller's thread.</summary>
+    internal void DeadLetter(ActorRegistration registration, string id, MailboxItem item, Exception exception)
+    {
+        if (this.DeadLetterObservers.Length == 0)
+            return;
+
+        var letter = new ActorDeadLetter(registration.Name, id, item.Label, item.Arguments, exception);
+        _ = Task.Run(async () =>
+        {
+            foreach (var observer in this.DeadLetterObservers)
+            {
+                try
+                {
+                    await observer.OnDeadLetterAsync(letter, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    this.CreateLogger(registration).LogError(ex, "Dead-letter observer {Observer} failed", observer.GetType().Name);
+                }
+            }
+        });
+    }
+
+
+    readonly record struct ActivationFailure(int Count, long RetryAt, Exception Error);
 
 
     internal void Remove(ActorActivation activation)

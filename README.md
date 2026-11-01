@@ -75,6 +75,8 @@ the same raw settings object the builder fills in.
 | **Virtual actors** | `Get<T>(id)` always works. Activation happens on the first call; deactivation after `IdleTimeout` (5 min). |
 | **Turn-based** | One call at a time per actor, and calls to different actors run in parallel. Not reentrant. |
 | **Deadlock detection** | A call that would wait on itself (`A -> B -> A`) throws `ActorDeadlockException` with the path instead of hanging. |
+| **Timeouts** | `CallTimeout` (30 s) fails a call that takes too long with `TimeoutException` and cancels its token; `DeactivationTimeout` bounds `OnDeactivateAsync`. |
+| **Failure handling** | A broken actor that fails to activate repeatedly fails fast (`ActivationRetryBackoff`); failed one-way work reaches `IActorDeadLetterObserver`s. |
 | **State** | `Actor<TState>` plus any number of named `IActorState<T>`s. ETag-checked writes, optional auto-save. See below. |
 | **State providers** | In-memory, files, or Shiny.DocumentDb (SQLite, PostgreSQL, SQL Server, Cosmos DB, IndexedDB, and more). |
 | **Lifecycle** | `OnActivateAsync`, `OnDeactivateAsync(reason)`, `DeactivateOnIdle()`, constructor DI from a scope per activation. |
@@ -206,9 +208,12 @@ await RegisterReminderAsync("standup", TimeSpan.FromHours(1),
     notification: new ReminderNotification("Standup", "Starts in 5 minutes") { Channel = "alerts" });
 ```
 
-Each such reminder becomes an OS-scheduled local notification. It's moved when the reminder advances, cancelled when
-it's removed, and re-synced at startup. The OS shows it on time whether or not the app is running, and tapping it opens
-the app, where the overdue reminder fires. `IActorReminderObserver` is the hook, if you want to mirror reminders anywhere else.
+Each such reminder becomes an OS-scheduled local notification, and a repeating one keeps its next few occurrences
+scheduled (`UseReminderNotifications(o => o.UpcomingOccurrences = 3)`). Removing the reminder cancels what is still
+pending; a notification already shown stays until the user dismisses it. The OS shows it on time whether or not the
+app is running, and tapping it opens the app, where the overdue reminder fires. An actor implementing
+`IReminderNotificationHandler` hears about the tap (`ReminderNotificationTap`: reminder, occurrence, action, text).
+`IActorReminderObserver` is the hook, if you want to mirror reminders anywhere else.
 
 ## Concurrency control
 
@@ -224,8 +229,10 @@ choose is when a call may *start*:
 | `[StatelessWorker(MaxLocalWorkers = 4)]` (class) | Several activations per id, and a call goes to an idle one. No state or reminders (SACT011). |
 
 A call that would wait on itself, directly or through other actors, throws `ActorDeadlockException` naming the path.
-Interleaving calls are exempt, because they can't deadlock. While an actor is shutting down, a call from one of its own
-running calls is still taken, and any other call is handed to the next activation, in order.
+Interleaving calls are exempt, because they can't deadlock, except during `OnActivateAsync`/`OnDeactivateAsync`,
+when nothing else starts. A `[ReadOnly]` call coming back from a running read-only call starts beside it. Whatever
+detection can't see is caught by `CallTimeout`. While an actor is shutting down, a call from one of its own
+running calls is still taken, and any other call is handed to the next activation, ahead of anything sent later.
 Don't use `ConfigureAwait(false)` inside an interleaving actor: that leaves its scheduler.
 
 ## Event sourcing
@@ -295,8 +302,15 @@ public sealed class AuditFilter : IActorCallFilter
 ActorRequestContext.Set("user", "allan");   // flows into the call, onward, and across remote calls
 ```
 
+Over HTTP the caller controls that context completely, so a server must set what it authorizes on itself:
+`expose.MapRequestContext("user", u => u.Identity?.Name)` drops the caller's `"user"` and takes it from the
+authenticated principal (see Remoting).
+
 Filters run inside the actor's turn, for asks and one-way calls, local or remote. An actor that implements
 `IActorCallFilter` filters its own calls, innermost.
+
+One-way work nobody waits on (a `[OneWay]` call or stream event that threw, or one whose actor failed to activate)
+goes to `actors.AddDeadLetterObserver<T>()`: retry it, park it, or alert.
 
 ## Telemetry
 
@@ -334,7 +348,8 @@ using var orders = host.Record<OrderPlaced>("store-1");   // .Items, await .Wait
 ```
 
 Fake time is shared through DI as `TimeProvider`. `WaitForQuietAsync()` waits until nothing is queued, running, or
-mid-reminder anywhere in the system.
+mid-reminder anywhere in the system. Seed reminders and events with `SetReminderAsync` and `AppendEventsAsync`. A store
+the test picks (`UseDocumentDb(...)`, `UseStateProvider<T>()`) replaces the in-memory one, helpers included.
 
 ## Remoting
 
@@ -346,8 +361,10 @@ serializable contract and a remote proxy for every actor interface.
 ```csharp
 builder.Services.AddShinyActors(actors => actors.ServeOverHttp(
     expose => expose
-        .Expose<ICounter>()            // nothing is reachable unless exposed
-        .ExposeStream<OrderPlaced>(),  // publish + server-sent events
+        .Expose<ICounter>()                                                     // nothing is reachable unless exposed
+        .Expose<IWallet>(call => call.ActorId == call.User.Identity?.Name)      // per call: by user, id, method
+        .ExposeStream<OrderPlaced>(s => s.Access == ActorStreamAccess.Subscribe) // per key: publish/subscribe
+        .MapRequestContext("user", u => u.Identity?.Name),                      // a server-owned context key
     http =>
     {
         http.AddAuthentication().AddApiKey(o => o.AddKey(key, "client"));
@@ -359,11 +376,12 @@ builder.Services.AddShinyActors(actors => actors.ServeOverHttp(
 ```
 
 Already building the server yourself? `server.MapActors(expose => ...).RequireAuthorization()` does the mapping alone.
+Idle stream subscriptions get an SSE heartbeat every `StreamHeartbeat` (15 s).
 
 **Client** (in the core package, plain `HttpClient`):
 
 ```csharp
-IActorSystem actors = new RemoteActorSystem(new HttpClient { BaseAddress = new("http://192.168.1.20:8080/actors/") });
+using var actors = new RemoteActorSystem(new Uri("http://192.168.1.20:8080/actors/")) { CallTimeout = TimeSpan.FromSeconds(10) };
 await actors.Get<ICounter>("bob").Increment();
 await foreach (var order in actors.GetStream<OrderPlaced>("store-1").ReadAllAsync(ct)) { ... }
 ```
@@ -372,7 +390,8 @@ await foreach (var order in actors.GetStream<OrderPlaced>("store-1").ReadAllAsyn
 |---|---|
 | Wire | `POST {prefix}/call/{actor}/{id}/{method}`, with a JSON array of arguments in and a JSON result out. Streams: `POST`/`GET` (SSE) `{prefix}/streams/{type}/{key}`. |
 | JSON | Every `JsonSerializerContext` in a project with actors is registered automatically, and primitives are built in. A type crossing the wire without metadata fails at `MapActors`, not on the first call. |
-| Errors | `RemoteActorException.StatusCode`: 400 bad arguments, 401/403 auth, 404 not exposed, 409 deadlock, 500 the actor threw. Exception details stay hidden unless `IncludeExceptionDetails`. |
+| Errors | `RemoteActorException.StatusCode`: 400 bad arguments (or `null` for a non-nullable one), 401/403 auth, 404 not exposed, 409 deadlock, 499 caller gone, 500 the actor threw, 502 a remote call the actor made failed, 504 timeout. Exception details stay hidden unless `IncludeExceptionDetails`. |
+| Deadlocks | The call chain travels in `x-actor-chain`, so `A -> remote B -> A` fails with 409 instead of hanging. |
 | Ids | Any string. Ids that aren't plain are sent as `~base64url`, because `%2F` and `..` don't survive every proxy. |
 | Remote streams | `ReadAllAsync` and `Subscribe` reconnect with backoff (1s, up to 30s). Durable streams resume from the last sequence seen; others miss what was published meanwhile. |
 | Tracing & context | `traceparent` and `x-actor-context` headers carry the caller's trace and `ActorRequestContext`. |
@@ -382,7 +401,7 @@ await foreach (var order in actors.GetStream<OrderPlaced>("store-1").ReadAllAsyn
 **Finding devices** (`Shiny.Actors.Discovery`, mDNS/Bonjour, no addresses to type):
 
 ```csharp
-await using var published = await mdns.PublishActorsAsync(DeviceInfo.Current.Name, port);   // server side
+actors.UseDiscovery().AdvertiseOverMdns(DeviceInfo.Current.Name);                            // server side, while it runs
 
 await foreach (var peer in mdns.BrowseActorPeersAsync(ct))                                   // client side
     if (peer.IsAvailable) actors = peer.Connect(http => http.DefaultRequestHeaders.Add("X-Api-Key", code));
@@ -422,6 +441,10 @@ protected override async void OnSleep() => await actorSystem.DeactivateAllAsync(
 | SACT009 | Two actors share an `[ActorName]` |
 | SACT010 | An `[ActorState]` parameter isn't an `IActorState<T>` |
 | SACT011 | A `[StatelessWorker]` has persistent state (`Actor<T>`, `JournaledActor<,>` or `[ActorState]`) |
+| SACT012 | Two methods share a wire key (`Foo(int)` and `Foo(int, CancellationToken)`, or `Foo()` from two interfaces) |
+| SACT013 | Two actor interfaces share a wire name |
+| SACT014 | *Warning*: a `[OneWay]` method takes a `CancellationToken` it never observes |
+| SACT015 | *Info*: a method's parameter or return type has no JSON metadata in this project, so remote calls fail |
 
 The generated code for each actor interface consists of a local proxy, a remote proxy and a wire contract; for each
 class, a registration. All of it is wired up by one module initializer.
@@ -458,3 +481,7 @@ samples/Sample.Maui                 "Shiny Chat" for iOS/Android/Mac: rooms as a
 - **`Sample.Console`** publishes as NativeAOT with zero trim warnings: an HTTP actor server and client, SQLite,
   durable streams and reminders in one binary.
 ```
+
+## Commercial Support
+
+Shipping this to production? [ShinySoft Technologies](https://shinysoft.biz), the company that builds and maintains the Shiny libraries, offers priority issue response, support agreements, architecture reviews and private office hours. See [Commercial Support](https://shinylib.net/foundation/support/?utm_source=github&utm_medium=readme#commercial-support) or [get in touch](https://shinysoft.biz/contact?utm_source=github&utm_medium=readme). Community support through GitHub issues and discussions stays free.

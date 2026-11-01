@@ -197,7 +197,8 @@ sealed class Journal<TState, TEvent> : IActorStateBinding
             }
             ActorTelemetry.StateWrites.Add(json.Count, new KeyValuePair<string, object?>("actor", this.activation.Registration.Name));
             ActorTelemetry.StateWriteDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds, new KeyValuePair<string, object?>("actor", this.activation.Registration.Name));
-            this.pending.Clear();
+            // only what was written: an interleaved turn may have raised more while the append was in flight
+            this.pending.RemoveRange(0, json.Count);
 
             var every = this.owner.SnapshotInterval;
             if (every > 0 && this.Version - this.snapshotVersion >= every)

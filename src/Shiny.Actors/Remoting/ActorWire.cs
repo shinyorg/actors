@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Shiny.Actors.Internals;
 
 namespace Shiny.Actors.Remoting;
 
@@ -43,14 +44,15 @@ public static class ActorWire
             {
                 var type = types[i];
                 values[i] = element.Deserialize(ActorJson.GetTypeInfo(type));
-                if (values[i] is null && type.IsValueType && Nullable.GetUnderlyingType(type) is null)
+                if (values[i] is null && !method.AcceptsNull(i))
                     throw BadArguments(method, $"argument {i} cannot be null");
                 i++;
             }
             return values;
         }
-        catch (JsonException ex)
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or InvalidOperationException or FormatException)
         {
+            // malformed JSON, or a value the type's converter refuses - the caller's fault either way
             throw BadArguments(method, ex.Message);
         }
     }
@@ -58,6 +60,13 @@ public static class ActorWire
 
     /// <summary>The header that carries <see cref="ActorRequestContext"/> across a remote call.</summary>
     public const string RequestContextHeader = "x-actor-context";
+
+    /// <summary>The header that carries the caller's call chain, so a cycle through other processes is a deadlock error, not a hang.</summary>
+    public const string CallChainHeader = "x-actor-chain";
+
+
+    /// <summary>The turns the current code runs inside, nearest first - null outside an actor. Send it as <see cref="CallChainHeader"/>.</summary>
+    public static string? EncodeCallChain() => CallChain.Current?.Encode();
 
 
     public static string? EncodeRequestContext(IReadOnlyDictionary<string, string> context)

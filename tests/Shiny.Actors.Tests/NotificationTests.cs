@@ -58,8 +58,8 @@ public class NotificationTests
         await host.Get<IAlarm>().SetWithAlert("water", TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(30), "Drink water");
         await host.AdvanceAsync(TimeSpan.FromMinutes(30), step: TimeSpan.FromMinutes(1));
 
-        var next = Assert.Single(notifications.Pending); // replaced, never duplicated
-        Assert.Equal(start.AddMinutes(60), next.ScheduleDate);
+        // the next occurrences, each once - the one that just fired is not rescheduled
+        Assert.Equal([start.AddMinutes(60), start.AddMinutes(90), start.AddMinutes(120)], notifications.Pending.Select(x => x.ScheduleDate!.Value).Order());
         Assert.Equal(["water"], await host.Get<IAlarm>().Rings());
     }
 
@@ -82,10 +82,11 @@ public class NotificationTests
 
 
     [Fact]
-    public void Notification_Ids_Are_Stable_And_Positive()
+    public void Notification_Ids_Are_Stable_Per_Occurrence_And_Positive()
     {
         var a = new ActorReminder("alarm", "x", "tick", DateTimeOffset.UnixEpoch, null);
-        Assert.Equal(ReminderNotificationObserver.NotificationId(a), ReminderNotificationObserver.NotificationId(a with { DueAt = DateTimeOffset.MaxValue }));
+        Assert.Equal(ReminderNotificationObserver.NotificationId(a), ReminderNotificationObserver.NotificationId(a with { Period = TimeSpan.FromHours(1) }));
+        Assert.NotEqual(ReminderNotificationObserver.NotificationId(a), ReminderNotificationObserver.NotificationId(a with { DueAt = DateTimeOffset.UnixEpoch.AddHours(1) })); // one per occurrence
         Assert.NotEqual(ReminderNotificationObserver.NotificationId(a), ReminderNotificationObserver.NotificationId(a with { Name = "tock" }));
         Assert.True(ReminderNotificationObserver.NotificationId(a) > 0);
     }

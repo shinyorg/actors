@@ -67,17 +67,17 @@
 
 	<ItemGroup>
 		<PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiVersion)" />
-		<PackageReference Include="Microsoft.Extensions.Logging.Debug" Version="10.0.0" />
-		<PackageReference Include="Shiny.Hosting.Maui" Version="5.8.1" />
-		<PackageReference Include="Shiny.Notifications" Version="5.8.1" />
-		<PackageReference Include="Shiny.Net.Discovery" Version="5.8.1" />
-		<PackageReference Include="Shiny.Net.HttpServer" Version="2.0.1" />
-		<PackageReference Include="Shiny.DocumentDb.Sqlite" Version="14.0.0" />
-		<!-- GHSA-2m69-gcr7-jv3q: Shiny.DocumentDb.Sqlite 14.0.0 pulls in 2.1.11; 2.1.12+ is patched -->
+		<PackageReference Include="Microsoft.Extensions.Logging.Debug" Version="10.0.14" />
+		<PackageReference Include="Shiny.Hosting.Maui" Version="6.5.2" />
+		<PackageReference Include="Shiny.Notifications" Version="6.5.2" />
+		<PackageReference Include="Shiny.Net.Discovery" Version="6.5.2" />
+		<PackageReference Include="Shiny.Net.HttpServer" Version="2.2.1" />
+		<PackageReference Include="Shiny.DocumentDb.Sqlite" Version="14.1.0" />
+		<!-- GHSA-2m69-gcr7-jv3q: Shiny.DocumentDb.Sqlite 14.1.0 still pulls in 2.1.11; 2.1.12+ is patched -->
 		<!-- pin each platform's own native package: the generic one carries Linux .so files that would shadow Android's -->
-		<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.13" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) != 'android' and $([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) != 'ios'" />
-		<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.ios" Version="2.1.13" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'" />
-		<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.android" Version="2.1.13" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
+		<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.14" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) != 'android' and $([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) != 'ios'" />
+		<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.ios" Version="2.1.14" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'" />
+		<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.android" Version="2.1.14" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
 	</ItemGroup>
 
 	<!-- UI automation agent for `maui devflow` - debug builds only -->

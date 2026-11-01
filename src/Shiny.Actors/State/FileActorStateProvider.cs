@@ -117,13 +117,24 @@ public sealed class FileActorStateProvider(string rootDirectory) : IActorStatePr
         {
             try
             {
-                return new FileStream(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+                // the lock file stays: deleting it on close lets a waiter lock the unlinked file while a third
+                // process creates a fresh one, and both go ahead
+                return new FileStream(LockPath(path), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1);
             }
-            catch (IOException) when (DateTime.UtcNow < deadline)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && DateTime.UtcNow < deadline)
             {
                 await Task.Delay(10, cancellationToken).ConfigureAwait(false);
             }
         }
+    }
+
+
+    // beside the state files, not among them: .locks/{file}.lock
+    static string LockPath(string path)
+    {
+        var folder = Path.Combine(Path.GetDirectoryName(path)!, ".locks");
+        Directory.CreateDirectory(folder);
+        return Path.Combine(folder, Path.GetFileName(path) + ".lock");
     }
 
 

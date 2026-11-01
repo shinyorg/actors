@@ -64,8 +64,10 @@ sealed class ActorStreamHub(ActorSystem system, ILogger logger)
             await log.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                var sequence = await this.AppendAsync(log, key, item, retain, cancellationToken).ConfigureAwait(false);
-                await this.DeliverAsync(key, new ActorStreamEvent<T>(sequence, item), cancellationToken).ConfigureAwait(false);
+                var sequence = await this.AppendAsync(log, key, item, cancellationToken).ConfigureAwait(false);
+                // stored now, so it goes out even if the publisher gives up - a retry would only store it twice
+                await this.DeliverAsync(key, new ActorStreamEvent<T>(sequence, item), CancellationToken.None).ConfigureAwait(false);
+                await this.TrimAsync<T>(key, sequence, retain).ConfigureAwait(false);
             }
             finally
             {
@@ -79,7 +81,7 @@ sealed class ActorStreamHub(ActorSystem system, ILogger logger)
     }
 
 
-    async ValueTask<long> AppendAsync<T>(DurableLog log, string key, T item, int retain, CancellationToken cancellationToken)
+    async ValueTask<long> AppendAsync<T>(DurableLog log, string key, T item, CancellationToken cancellationToken)
     {
         var streamKey = LogKey<T>(key);
         var json = JsonSerializer.SerializeToUtf8Bytes(item, ActorJson.GetTypeInfo<T>());
@@ -99,12 +101,25 @@ sealed class ActorStreamHub(ActorSystem system, ILogger logger)
             }
         }
 
-        // trim in steps rather than on every publish
-        var version = log.Version.Value;
-        if (version > retain && version % Math.Max(1, retain / 10) == 0)
-            await store.TrimAsync(streamKey, version - retain, cancellationToken).ConfigureAwait(false);
+        return log.Version.Value;
+    }
 
-        return version;
+
+    // after delivery, and never failing the publish: the event is stored and delivered - a trim is only housekeeping
+    async ValueTask TrimAsync<T>(string key, long version, int retain)
+    {
+        // in steps rather than on every publish
+        if (version <= retain || version % Math.Max(1, retain / 10) != 0)
+            return;
+
+        try
+        {
+            await system.EventStore.TrimAsync(LogKey<T>(key), version - retain, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to trim stream {Stream} - it will be tried again later", key);
+        }
     }
 
 

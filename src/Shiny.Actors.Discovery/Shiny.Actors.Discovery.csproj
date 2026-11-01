@@ -10,11 +10,13 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Shiny.Net.Discovery" Version="5.8.1" />
+    <PackageReference Include="Shiny.Net.Discovery" Version="6.5.2" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Shiny.Actors\Shiny.Actors.csproj" />
+    <!-- AdvertiseOverMdns follows the actor server's lifecycle -->
+    <ProjectReference Include="..\Shiny.Actors.HttpServer\Shiny.Actors.HttpServer.csproj" />
   </ItemGroup>
 
 </Project>

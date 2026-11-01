@@ -19,6 +19,7 @@ sealed class ActorReminderService : IAsyncDisposable
     readonly SemaphoreSlim gate = new(1, 1);
     readonly SemaphoreSlim firing = new(1, 1);
     readonly ITimer timer;
+    readonly Lock arming = new();
     ConcurrentDictionary<(string, string, string), ActorReminder>? reminders;
     volatile bool disposed;
     int inFlight; // timer fired, run not finished - quiet detection must not slip through the gap
@@ -40,22 +41,32 @@ sealed class ActorReminderService : IAsyncDisposable
     /// <summary>Loads persisted reminders and arms the timer, so reminders fire without any actor being touched.</summary>
     public void Start()
     {
+        Interlocked.Increment(ref this.inFlight); // quiet only once the table is loaded and observers caught up
         using (ExecutionContext.SuppressFlow())
         {
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    var loaded = await this.LockedAsync(all => Task.FromResult(all.Values.ToList()), CancellationToken.None).ConfigureAwait(false);
+                    await this.LockedAsync(_ => Task.FromResult(true), CancellationToken.None).ConfigureAwait(false);
                     this.Arm();
 
-                    // the OS schedule may be gone (reinstall, cleared notifications) - bring it back in line
-                    foreach (var reminder in loaded)
-                        await this.NotifyAsync(reminder, removed: false).ConfigureAwait(false);
+                    // the OS schedule may be gone (reinstall, cleared notifications) - bring it back in line. What is
+                    // there now, under the gate: a snapshot from before would re-schedule what was since removed.
+                    await this.LockedAsync(async all =>
+                    {
+                        foreach (var reminder in all.Values.ToList())
+                            await this.NotifyAsync(reminder, removed: false).ConfigureAwait(false);
+                        return true;
+                    }, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
                     this.logger.LogError(ex, "Failed to load actor reminders");
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref this.inFlight);
                 }
             });
         }
@@ -68,10 +79,12 @@ sealed class ActorReminderService : IAsyncDisposable
         {
             await this.store.SaveAsync(reminder, cancellationToken).ConfigureAwait(false);
             all[reminder.Key] = reminder;
+            this.Arm();
+
+            // observers hear about changes in the order they happened - a slower notification can't overtake a newer one
+            await this.NotifyAsync(reminder, removed: false).ConfigureAwait(false);
             return true;
         }, cancellationToken).ConfigureAwait(false);
-        this.Arm();
-        await this.NotifyAsync(reminder, removed: false).ConfigureAwait(false);
     }
 
 
@@ -83,14 +96,11 @@ sealed class ActorReminderService : IAsyncDisposable
                 return null;
 
             await this.store.RemoveAsync(existing, cancellationToken).ConfigureAwait(false);
+            await this.NotifyAsync(existing, removed: true).ConfigureAwait(false);
             return existing;
         }, cancellationToken).ConfigureAwait(false);
 
-        if (removed is null)
-            return false;
-
-        await this.NotifyAsync(removed, removed: true).ConfigureAwait(false);
-        return true;
+        return removed is not null;
     }
 
 
@@ -145,6 +155,9 @@ sealed class ActorReminderService : IAsyncDisposable
         await this.firing.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (this.disposed)
+                return 0; // a background job that outlived the system - nothing to deliver to, nothing failed
+
             var now = this.system.TimeProvider.GetUtcNow();
             var due = await this.LockedAsync<List<ActorReminder>>(
                 all => Task.FromResult(all.Values.Where(x => x.DueAt <= now).ToList()),
@@ -187,16 +200,19 @@ sealed class ActorReminderService : IAsyncDisposable
             {
                 this.logger.LogError(ex, "Reminder {Reminder} for {Actor}/{Id} failed - it will be retried", reminder.Name, reminder.ActorName, reminder.ActorId);
             }
-
-            if (deactivateAfter && !wasActive)
-                await this.system.DeactivateAsync(registration, reminder.ActorId).ConfigureAwait(false);
+            finally
+            {
+                // most of all when the OS is ending the job: what it woke must be written before the app is suspended
+                if (deactivateAfter && !wasActive)
+                    await this.system.DeactivateAsync(registration, reminder.ActorId).ConfigureAwait(false);
+            }
         }
 
-        var outcome = await this.LockedAsync<(ActorReminder Reminder, bool Removed)?>(async all =>
+        await this.LockedAsync(async all =>
         {
             // unregistered or re-registered while it was firing - the newer intent wins
             if (!all.TryGetValue(reminder.Key, out var current) || current != reminder)
-                return null;
+                return false;
 
             ActorReminder? next = (delivered, reminder.Period) switch
             {
@@ -209,16 +225,18 @@ sealed class ActorReminderService : IAsyncDisposable
             {
                 all.TryRemove(reminder.Key, out _);
                 await this.store.RemoveAsync(reminder, CancellationToken.None).ConfigureAwait(false);
-                return (reminder, true);
+                await this.NotifyAsync(reminder, removed: true).ConfigureAwait(false);
+                return true;
             }
 
             all[reminder.Key] = next;
             await this.store.SaveAsync(next, CancellationToken.None).ConfigureAwait(false);
-            return (next, false);
-        }, CancellationToken.None).ConfigureAwait(false);
 
-        if (outcome is { } changed)
-            await this.NotifyAsync(changed.Reminder, changed.Removed).ConfigureAwait(false);
+            // a retry a minute out is not a new schedule - an observer would post a notification for every attempt
+            if (delivered)
+                await this.NotifyAsync(next, removed: false).ConfigureAwait(false);
+            return true;
+        }, CancellationToken.None).ConfigureAwait(false);
 
         if (delivered)
             ActorTelemetry.RemindersFired.Add(1, new KeyValuePair<string, object?>("actor", reminder.ActorName));
@@ -277,22 +295,34 @@ sealed class ActorReminderService : IAsyncDisposable
         if (this.disposed || this.reminders is null)
             return;
 
-        var snapshot = this.reminders.Values; // a point-in-time copy
-        DateTimeOffset? next = snapshot.Count == 0 ? null : snapshot.Min(x => x.DueAt);
-
-        if (next is null)
+        // read and set together: a stale read applied after a newer one would push an earlier reminder back
+        lock (this.arming)
         {
-            this.timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-            return;
+            var snapshot = this.reminders.Values; // a point-in-time copy
+            DateTimeOffset? next = snapshot.Count == 0 ? null : snapshot.Min(x => x.DueAt);
+
+            if (next is null)
+            {
+                this.timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                return;
+            }
+
+            // a timer counts from when it is changed: if the clock jumped between reading it and that (a fake clock
+            // advanced by another thread), the reminder would fire that much late - so read it again and re-set
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                var before = this.system.TimeProvider.GetUtcNow();
+                var delay = next.Value - before;
+                if (delay < TimeSpan.Zero)
+                    delay = TimeSpan.Zero;
+                else if (delay > MaxTimerDelay)
+                    delay = MaxTimerDelay; // re-armed when it fires; keeps far-off reminders honest across clock changes
+
+                this.timer.Change(delay, Timeout.InfiniteTimeSpan);
+                if (this.system.TimeProvider.GetUtcNow() - before < TimeSpan.FromMilliseconds(100))
+                    break;
+            }
         }
-
-        var delay = next.Value - this.system.TimeProvider.GetUtcNow();
-        if (delay < TimeSpan.Zero)
-            delay = TimeSpan.Zero;
-        else if (delay > MaxTimerDelay)
-            delay = MaxTimerDelay; // re-armed when it fires; keeps far-off reminders honest across clock changes
-
-        this.timer.Change(delay, Timeout.InfiniteTimeSpan);
     }
 
 

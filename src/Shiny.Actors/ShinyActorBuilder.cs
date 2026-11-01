@@ -138,6 +138,17 @@ public sealed class ShinyActorBuilder
         return this;
     }
 
+    public ShinyActorBuilder AddDeadLetterObserver(IActorDeadLetterObserver observer)
+        => this.Configure(o => o.AddDeadLetterObserver(observer));
+
+    /// <summary>A dead-letter observer created by the container, so it can take dependencies.</summary>
+    public ShinyActorBuilder AddDeadLetterObserver<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] TObserver>()
+        where TObserver : class, IActorDeadLetterObserver
+    {
+        this.Services.TryAddEnumerable(ServiceDescriptor.Singleton<IActorDeadLetterObserver, TObserver>());
+        return this;
+    }
+
     #endregion
 }
 

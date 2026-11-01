@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Time.Testing;
 using Shiny.Actors.Remoting;
 
@@ -9,8 +11,8 @@ namespace Shiny.Actors.Testing;
 
 
 /// <summary>
-/// An actor system for tests: fake time you advance by hand, in-memory state/reminders/events you can seed and
-/// inspect, and a record of every call. Framework-agnostic - use it from xUnit, NUnit, MSTest.
+/// An actor system for tests: fake time you advance by hand, state/reminders/events you can seed and inspect
+/// (in memory unless the test picks a store), and a record of every call. Framework-agnostic - use it from xUnit, NUnit, MSTest.
 /// </summary>
 /// <example>
 /// <code>
@@ -30,7 +32,11 @@ public sealed class ActorTestHost : IAsyncDisposable
 
 
     /// <param name="services">Register what your actors' constructors need.</param>
-    /// <param name="actors">Further actor setup, as in <c>AddShinyActors</c> - applied after the test defaults, so it can override them.</param>
+    /// <param name="actors">
+    /// Further actor setup, as in <c>AddShinyActors</c> - applied after the test defaults, so it can override them: a
+    /// store chosen here (<c>UseStateProvider</c>, <c>UseDocumentDb</c>...) is the one the system uses, and the one the
+    /// host's seeding and inspection helpers read and write.
+    /// </param>
     /// <param name="start">Where the fake clock starts. Default: 2026-01-01 00:00 UTC.</param>
     public ActorTestHost(Action<IServiceCollection>? services = null, Action<ShinyActorBuilder>? actors = null, DateTimeOffset? start = null)
     {
@@ -39,13 +45,15 @@ public sealed class ActorTestHost : IAsyncDisposable
         var collection = new ServiceCollection();
         collection.AddSingleton<TimeProvider>(this.Time); // anything else that tells time sees the fake clock too
         services?.Invoke(collection);
+
+        // in-memory stores as container defaults, not options - so anything the test registers or configures wins
+        collection.TryAddSingleton<IActorStateProvider>(new InMemoryActorStateProvider());
+        collection.TryAddSingleton<IActorReminderStore>(new InMemoryActorReminderStore());
+        collection.TryAddSingleton<IActorEventStore>(new InMemoryActorEventStore());
         collection.AddShinyActors(builder =>
         {
             builder
                 .Configure(o => o.TimeProvider = this.Time)
-                .UseStateProvider(this.StateStore)
-                .UseReminderStore(this.ReminderStore)
-                .UseEventStore(this.EventStore)
                 .AddCallFilter(new Recorder(this.calls));
 
             actors?.Invoke(builder);
@@ -60,9 +68,14 @@ public sealed class ActorTestHost : IAsyncDisposable
     public ActorSystem System { get; }
     public IServiceProvider Services => this.services;
 
-    public InMemoryActorStateProvider StateStore { get; } = new();
-    public InMemoryActorReminderStore ReminderStore { get; } = new();
-    public InMemoryActorEventStore EventStore { get; } = new();
+    /// <summary>The default state provider the system uses - in memory unless the test chose another.</summary>
+    public IActorStateProvider StateStore => this.System.GetStateProvider(null);
+
+    /// <summary>The reminder store the system uses - in memory unless the test chose another.</summary>
+    public IActorReminderStore ReminderStore => this.System.Options.ReminderStore ?? this.services.GetRequiredService<IActorReminderStore>();
+
+    /// <summary>The event store the system uses - in memory unless the test chose another.</summary>
+    public IActorEventStore EventStore => this.System.EventStore;
 
     /// <summary>Every actor method call so far, in the order they finished.</summary>
     public IReadOnlyList<RecordedCall> Calls => [.. this.calls];
@@ -125,42 +138,94 @@ public sealed class ActorTestHost : IAsyncDisposable
 
 
     /// <summary>What <typeparamref name="TActor"/> has stored for <paramref name="id"/> - null when nothing is.</summary>
+    /// <remarks>Read the way the actor reads it: a <c>[StateVersion]</c> type is migrated first.</remarks>
     public async Task<TState?> GetStateAsync<TActor, TState>(string id = DefaultId, string stateName = ActorStateKey.DefaultStateName)
         where TActor : Actor
         where TState : class
-        => (await this.StateStore.ReadAsync(Key<TActor>(id, stateName), TypeInfo<TState>(), CancellationToken.None).ConfigureAwait(false)).State;
+    {
+        var schema = this.System.Schemas.For(typeof(TState));
+        var provider = this.ProviderFor<TActor>();
+        var key = Key<TActor>(id, stateName);
+        if (!schema.IsVersioned)
+            return (await provider.ReadAsync(key, TypeInfo<TState>(), CancellationToken.None).ConfigureAwait(false)).State;
+
+        var raw = await provider.ReadAsync(key, RemotingJsonContext.Default.JsonObject, CancellationToken.None).ConfigureAwait(false);
+        return raw.State is null ? null : schema.Upgrade(raw.State).Deserialize(TypeInfo<TState>());
+    }
 
 
     /// <summary>Seeds state before the actor activates - set up a scenario without driving calls to reach it.</summary>
+    /// <remarks>Written the way the actor writes it: a <c>[StateVersion]</c> type carries its version stamp.</remarks>
     public async Task SetStateAsync<TActor, TState>(TState state, string id = DefaultId, string stateName = ActorStateKey.DefaultStateName)
         where TActor : Actor
         where TState : class
     {
+        var schema = this.System.Schemas.For(typeof(TState));
+        var provider = this.ProviderFor<TActor>();
         var key = Key<TActor>(id, stateName);
-        var current = await this.StateStore.ReadAsync(key, TypeInfo<TState>(), CancellationToken.None).ConfigureAwait(false);
-        await this.StateStore.WriteAsync(key, state, TypeInfo<TState>(), current.ETag, CancellationToken.None).ConfigureAwait(false);
+        var current = await provider.ReadAsync(key, RemotingJsonContext.Default.JsonObject, CancellationToken.None).ConfigureAwait(false);
+
+        if (schema.IsVersioned)
+            await provider.WriteAsync(key, schema.Stamp((JsonObject)JsonSerializer.SerializeToNode(state, TypeInfo<TState>())!), RemotingJsonContext.Default.JsonObject, current.ETag, CancellationToken.None).ConfigureAwait(false);
+        else
+            await provider.WriteAsync(key, state, TypeInfo<TState>(), current.ETag, CancellationToken.None).ConfigureAwait(false);
     }
 
 
-    /// <summary>The confirmed events of an event-sourced actor.</summary>
+    /// <summary>The confirmed events of an event-sourced actor (upcast, for a <c>[StateVersion]</c> event type).</summary>
     public async Task<IReadOnlyList<TEvent>> GetEventsAsync<TActor, TEvent>(string id = DefaultId)
         where TActor : Actor
         where TEvent : class
     {
         var events = new List<TEvent>();
+        var schema = this.System.Schemas.For(typeof(TEvent));
         var info = TypeInfo<TEvent>();
-        await foreach (var e in this.EventStore.ReadAsync(Key<TActor>(id, "journal"), 0, CancellationToken.None).ConfigureAwait(false))
-            events.Add(JsonSerializer.Deserialize(e.Json.Span, info)!);
+        await foreach (var e in this.EventStore.ReadAsync(Key<TActor>(id, JournalState), 0, CancellationToken.None).ConfigureAwait(false))
+        {
+            events.Add(schema.IsVersioned
+                ? schema.Upgrade(JsonNode.Parse(e.Json.Span)!.AsObject()).Deserialize(info)!
+                : JsonSerializer.Deserialize(e.Json.Span, info)!);
+        }
         return events;
+    }
+
+
+    /// <summary>
+    /// Seeds history for an event-sourced actor: appends <paramref name="events"/> to its log, after whatever is
+    /// there. Do it before the actor activates - an active one does not see them until it reactivates.
+    /// </summary>
+    /// <returns>The log's version after the append.</returns>
+    public async Task<long> AppendEventsAsync<TActor, TEvent>(IEnumerable<TEvent> events, string id = DefaultId, DateTimeOffset? timestamp = null)
+        where TActor : Actor
+        where TEvent : class
+    {
+        var schema = this.System.Schemas.For(typeof(TEvent));
+        var info = TypeInfo<TEvent>();
+        var json = events
+            .Select(e => (ReadOnlyMemory<byte>)(schema.IsVersioned
+                ? JsonSerializer.SerializeToUtf8Bytes(schema.Stamp((JsonObject)JsonSerializer.SerializeToNode(e, info)!), RemotingJsonContext.Default.JsonObject)
+                : JsonSerializer.SerializeToUtf8Bytes(e, info)))
+            .ToList();
+
+        var key = Key<TActor>(id, JournalState);
+        var version = await this.EventStore.GetVersionAsync(key, CancellationToken.None).ConfigureAwait(false);
+        return await this.EventStore.AppendAsync(key, version, json, timestamp ?? this.Time.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
     }
 
 
     /// <summary>Reminders <typeparamref name="TActor"/> has registered for <paramref name="id"/>.</summary>
     public async Task<IReadOnlyList<ActorReminder>> GetRemindersAsync<TActor>(string id = DefaultId) where TActor : Actor
-    {
-        var name = NameOf<TActor>();
-        return [.. (await this.ReminderStore.GetAllAsync(CancellationToken.None).ConfigureAwait(false)).Where(x => x.ActorName == name && x.ActorId == id)];
-    }
+        => await this.System.Reminders.GetAsync(NameOf<TActor>(), id, CancellationToken.None).ConfigureAwait(false);
+
+
+    /// <summary>
+    /// Seeds a reminder as if <typeparamref name="TActor"/> had registered it - it is stored, armed and reported to
+    /// observers (notifications) exactly like one the actor registers, and fires as the clock reaches
+    /// <paramref name="dueAt"/>. Replaces a reminder with the same name.
+    /// </summary>
+    public async Task SetReminderAsync<TActor>(string name, DateTimeOffset dueAt, TimeSpan? period = null, ReminderNotification? notification = null, string id = DefaultId)
+        where TActor : Actor
+        => await this.System.Reminders.RegisterAsync(new ActorReminder(NameOf<TActor>(), id, name, dueAt, period, notification), CancellationToken.None).ConfigureAwait(false);
 
 
     public async ValueTask DisposeAsync()
@@ -170,7 +235,18 @@ public sealed class ActorTestHost : IAsyncDisposable
     }
 
 
+    const string JournalState = "journal";
+
     static ActorStateKey Key<TActor>(string id, string stateName) => new(NameOf<TActor>(), id, stateName);
+
+
+    // the provider the actor itself would use: its [StateProvider], or the default
+    IActorStateProvider ProviderFor<TActor>()
+    {
+        ActorRegistry.EnsureInitialized(typeof(TActor).Assembly);
+        var registration = ActorRegistry.FindByImplementation(typeof(TActor));
+        return this.System.GetStateProvider(registration?.StateProviderName);
+    }
 
 
     static string NameOf<TActor>()

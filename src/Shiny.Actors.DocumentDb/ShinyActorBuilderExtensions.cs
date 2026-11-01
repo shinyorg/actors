@@ -1,4 +1,5 @@
 using Shiny.Actors;
+using Shiny.Actors.DocumentDb;
 using Shiny.DocumentDb;
 
 namespace Microsoft.Extensions.DependencyInjection;
@@ -8,12 +9,18 @@ public static class DocumentDbShinyActorBuilderExtensions
 {
     /// <summary>
     /// Actor state, reminders and event logs in a document store built for them on <paramref name="databaseProvider"/>.
+    /// The container creates the store once and disposes it with itself.
     /// </summary>
     /// <example><code>
     /// actors.UseDocumentDb(new SqliteDatabaseProvider($"Data Source={Path.Combine(FileSystem.AppDataDirectory, "actors.db")}"));
     /// </code></example>
     public static ShinyActorBuilder UseDocumentDb(this ShinyActorBuilder builder, IDatabaseProvider databaseProvider, Action<DocumentStoreOptions>? configure = null)
-        => builder.Configure(o => o.UseDocumentDb(databaseProvider, configure));
+    {
+        // keyed by this call, so a second UseDocumentDb (or the app's own IDocumentStore) never shares or replaces it
+        var key = new object();
+        builder.Services.AddKeyedSingleton<IDocumentStore>(key, (_, _) => ActorDocumentStore.Create(databaseProvider, configure));
+        return builder.Configure((o, services) => o.UseDocumentDb(services.GetRequiredKeyedService<IDocumentStore>(key)));
+    }
 
 
     /// <summary>

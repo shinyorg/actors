@@ -26,6 +26,9 @@ unless there's a reason not to.
      everywhere. A change that introduces reflection, or an unannotated dynamic dependency, is a
      regression, not a warning to suppress. `samples/Sample.Console` publishes NativeAOT in CI and must
      stay at zero warnings.
+   - The suite is xunit v4 on Microsoft.Testing.Platform (`global.json` opts `dotnet test` in), so filters are
+     xunit's own: `dotnet test --project tests/Shiny.Actors.Tests/Shiny.Actors.Tests.csproj --filter-not-trait
+     "Category=Network"`, `--filter-class "*Reentrancy*"`. VSTest's `--filter`/`--logger` are rejected.
    - Run the suite several times (`for i in 1 2 3 4 5; do dotnet test ...; done`). Timing-sensitive
      failures have been real bugs here more often than flaky tests: a racy count in the stateless-worker
      pool, and a provider throwing synchronously past a guard. Find the cause before touching the test.
@@ -34,9 +37,9 @@ unless there's a reason not to.
      are process-wide, so scope telemetry assertions by trace id or by an actor type only that test uses.
 
 2. **Documentation site** (`~/Desktop/dev/documentation/src/content/docs/actors/`)
-   - **The folder doesn't exist yet.** The first docs change creates it: an `index.mdx` (overview + package
-     table), feature pages, and `release-notes.mdx`. It also needs a sidebar node in `src/sidebar-topics.mjs`
-     in that repo. Crib the structure from the `httpserver/` folder next to it.
+   - One page per feature area (`lifecycle`, `state`, `concurrency`, `streams`, `reminders`, `filters`, `remoting`,
+     `platforms`, `testing`, `diagnostics`) plus `index.mdx` and `release-notes.mdx`. A new page also needs an entry
+     under the Actors node in `src/sidebar-topics.mjs` in that repo.
    - Update the relevant feature page, and add a **release note** (rules below).
    - Pages are `.mdx`; release notes use the `<RN>` component
      (`import RN from '/src/components/ReleaseNote.astro'`), with `type="feature|enhancement|fix|breaking"`.

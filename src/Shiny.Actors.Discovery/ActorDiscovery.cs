@@ -79,11 +79,13 @@ public static class ActorDiscovery
         if (!service.IsResolved)
             return null;
 
-        // prefer IPv4: link-local IPv6 needs a scope id that a URL can't carry reliably
+        // prefer IPv4: link-local IPv6 needs a scope id
         var endpoint = service.GetEndPoint(AddressFamily.InterNetwork) ?? service.GetEndPoint();
         if (endpoint is null)
             return null;
 
+        // a scoped address prints as fe80::1%4. RFC 6874 would write the % as %25, but System.Uri keeps that literally and
+        // HttpClient then fails to connect - the raw form is the one .NET round-trips to the socket.
         var host = endpoint.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{endpoint.Address}]" : endpoint.Address.ToString();
         var path = service.GetTxt(PathKey) ?? "/actors";
         return new ActorPeer(service.FullName, service.InstanceName, new Uri($"http://{host}:{endpoint.Port}{path.TrimEnd('/')}/"));
@@ -100,12 +102,26 @@ public sealed record ActorPeer(string Id, string Name, Uri? BaseAddress)
     public bool IsAvailable => this.BaseAddress is not null;
 
 
-    /// <summary>The peer's actors, through the same <see cref="IActorSystem"/> as local ones.</summary>
+    /// <summary>The peer's actors, through the same <see cref="IActorSystem"/> as local ones. Dispose it to release its HttpClient.</summary>
     /// <param name="configure">Add authentication headers and the like.</param>
     public RemoteActorSystem Connect(Action<HttpClient>? configure = null)
     {
-        var http = new HttpClient { BaseAddress = this.BaseAddress ?? throw new InvalidOperationException($"Peer '{this.Name}' is no longer available.") };
+        var http = new HttpClient { BaseAddress = this.Address };
         configure?.Invoke(http);
-        return new RemoteActorSystem(http);
+        return new RemoteActorSystem(http, null, ownsHttpClient: true);
     }
+
+
+    /// <summary>
+    /// The peer's actors through a caller-owned <paramref name="httpClient"/> - one shared by many peers, or from
+    /// IHttpClientFactory. Its BaseAddress is ignored: calls go to this peer. Disposing the result leaves the client alone.
+    /// </summary>
+    public RemoteActorSystem Connect(HttpClient httpClient)
+    {
+        ArgumentNullException.ThrowIfNull(httpClient);
+        return new RemoteActorSystem(new HttpActorTransport(httpClient, this.Address));
+    }
+
+
+    Uri Address => this.BaseAddress ?? throw new InvalidOperationException($"Peer '{this.Name}' is no longer available.");
 }

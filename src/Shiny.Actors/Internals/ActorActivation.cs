@@ -34,6 +34,7 @@ sealed class ActorActivation
     readonly List<IActorStateBinding> states = [];
     readonly AutoSaveMode autoSave;
     readonly KeyValuePair<string, object?> actorTag;
+    readonly int capacity;
 
     // dispatcher state - guarded by sync
     readonly Lock sync = new();
@@ -42,6 +43,7 @@ sealed class ActorActivation
     readonly HashSet<CallChain> running = [];
     readonly HashSet<CallChain> readers = [];
     CallChain? exclusiveTurn;
+    CallChain? lifecycleTurn; // activating or deactivating - nothing else starts until it's done
     TaskCompletionSource wake = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     bool constructed;
@@ -75,6 +77,7 @@ sealed class ActorActivation
         this.actorTag = new("actor", registration.Name);
 
         var capacity = system.Options.MailboxCapacity;
+        this.capacity = capacity > 0 ? capacity : int.MaxValue;
         this.mailbox = capacity > 0
             ? Channel.CreateBounded<MailboxItem>(new BoundedChannelOptions(capacity) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait })
             : Channel.CreateUnbounded<MailboxItem>(new UnboundedChannelOptions { SingleReader = true });
@@ -186,11 +189,15 @@ sealed class ActorActivation
             return false;
 
         var mode = item.GetMode(this.Registration);
-        if (mode == TurnMode.Interleave)
-            return false;
-
         lock (this.sync)
         {
+            // even an interleaving call waits for OnActivateAsync/OnDeactivateAsync - which here is waiting on it
+            if (this.lifecycleTurn is { } lifecycle && chain.Contains(lifecycle))
+                return true;
+
+            if (mode == TurnMode.Interleave)
+                return false;
+
             if (this.exclusiveTurn is { } exclusive && chain.Contains(exclusive))
                 return true;
 
@@ -265,11 +272,15 @@ sealed class ActorActivation
             {
                 this.Logger.LogError(ex, "Actor {Actor} failed to activate", this);
                 this.stopping = true;
+                this.System.ActivationFailed(this, ex); // before Completion, so callers retrying see the backoff
                 this.mailbox.Writer.TryComplete();
                 this.FailPending(ex);
+                this.DisposeTimersAndSubscriptions(); // OnActivateAsync may have started some before it threw
                 await this.DisposeInstanceAsync().ConfigureAwait(false);
                 return;
             }
+
+            this.System.ActivationSucceeded(this);
 
             await this.DispatchAsync().ConfigureAwait(false);
             await this.DeactivateAsync().ConfigureAwait(false);
@@ -281,9 +292,42 @@ sealed class ActorActivation
         }
         finally
         {
-            this.System.Remove(this);
+            this.HandOver();
             await this.RepostDeferredAsync().ConfigureAwait(false);
             this.completion.TrySetResult();
+        }
+    }
+
+
+    /// <summary>
+    /// Leaves the system. Calls set aside while stopping go ahead of everything else into the next activation, which
+    /// takes this one's place in the same step - nothing posted in between can overtake them, and they are never
+    /// in neither place.
+    /// </summary>
+    void HandOver()
+    {
+        if (this.deferred.Count > 0 && !this.Registration.IsStatelessWorker)
+        {
+            var successor = new ActorActivation(this.System, this.Registration, this.Id);
+            successor.Seed(this.deferred);
+            if (this.System.TryReplace(this, successor))
+            {
+                this.deferred.Clear();
+                successor.EnsureStarted();
+                return;
+            }
+        }
+        this.System.Remove(this);
+    }
+
+
+    // before it is started or visible to anyone: queued ahead of whatever its mailbox receives
+    void Seed(List<MailboxItem> items)
+    {
+        lock (this.sync)
+        {
+            foreach (var item in items)
+                this.pending.Enqueue(item);
         }
     }
 
@@ -306,8 +350,10 @@ sealed class ActorActivation
 
             lock (this.sync)
             {
-                // taken off the mailbox and queued in one step, so Load never sees a call in neither place
-                while (reader.TryRead(out var item))
+                // taken off the mailbox and queued in one step, so Load never sees a call in neither place.
+                // A bounded mailbox is only drained as far as its capacity - the rest wait in the channel, so
+                // callers past it wait too (back pressure) instead of the queue growing behind its back.
+                while (this.pending.Count < this.capacity && reader.TryRead(out var item))
                     this.Accept(item);
 
                 this.Pump();
@@ -329,7 +375,11 @@ sealed class ActorActivation
                     return;
             }
 
-            if (mailOpen)
+            bool full;
+            lock (this.sync)
+                full = this.pending.Count >= this.capacity;
+
+            if (mailOpen && !full)
             {
                 mailWait ??= reader.WaitToReadAsync().AsTask();
                 if (await Task.WhenAny(mailWait, signal).ConfigureAwait(false) == mailWait)
@@ -363,8 +413,11 @@ sealed class ActorActivation
                 return;
             }
 
-            if (item.GetMode(this.Registration) == TurnMode.Interleave)
+            var mode = item.GetMode(this.Registration);
+            if (mode == TurnMode.Interleave)
                 this.StartTurn(item, TurnMode.Interleave);
+            else if (mode == TurnMode.ReadOnly && this.IsCalledByReader(item))
+                this.StartTurn(item, TurnMode.ReadOnly); // queued behind a waiting exclusive call, it could never start
             else
                 this.pending.Enqueue(item);
         }
@@ -433,6 +486,11 @@ sealed class ActorActivation
     }
 
 
+    // under sync: a read-only call whose caller is (transitively) one of the read-only turns running here
+    bool IsCalledByReader(MailboxItem item)
+        => this.exclusiveTurn is null && item.Chain is { } chain && this.readers.Any(chain.Contains);
+
+
     // under sync: a call made from inside one of this activation's running turns
     bool IsOwnCall(MailboxItem item)
     {
@@ -472,7 +530,13 @@ sealed class ActorActivation
 
     void Defer(MailboxItem item)
     {
-        if (item is not ControlItem)
+        if (item is ControlItem)
+            return;
+
+        // a tick of this instance's timer, an event for this instance's subscription: both end with the instance
+        if (item.BelongsToInstance)
+            item.Fail(new ObjectDisposedException(this.ToString()));
+        else
             this.deferred.Add(item);
     }
 
@@ -492,6 +556,8 @@ sealed class ActorActivation
             catch (Exception ex)
             {
                 item.Fail(ex);
+                if (item.IsOneWay)
+                    this.System.DeadLetter(this.Registration, this.Id, item, ex);
             }
         }
         this.deferred.Clear();
@@ -539,6 +605,8 @@ sealed class ActorActivation
             // asks report to their caller; only one-way work reaches here
             activity.Failed(ex);
             this.Logger.LogError(ex, "Actor {Actor} failed processing a one-way call ({Label})", this, item.Label);
+            if (item.IsOneWay)
+                this.System.DeadLetter(this.Registration, this.Id, item, ex);
         }
         finally
         {
@@ -590,29 +658,33 @@ sealed class ActorActivation
 
     async Task DeactivateAsync()
     {
-        lock (this.timers)
-        {
-            foreach (var timer in this.timers.ToArray())
-                timer.Dispose();
-        }
-        lock (this.subscriptions)
-        {
-            foreach (var sub in this.subscriptions)
-                sub.Dispose();
-            this.subscriptions.Clear();
-        }
+        this.DisposeTimersAndSubscriptions();
 
+        var finished = true;
         try
         {
-            using var cts = new CancellationTokenSource(this.System.Options.DeactivationTimeout, this.System.TimeProvider);
-            await this.RunOnSchedulerAsync(ct => this.actor!.OnDeactivateAsync(this.reason, ct), cts.Token).ConfigureAwait(false);
+            var timeout = this.System.Options.DeactivationTimeout;
+            using var cts = new CancellationTokenSource(timeout, this.System.TimeProvider);
+            var deactivating = this.RunOnSchedulerAsync(ct => this.actor!.OnDeactivateAsync(this.reason, ct), cts.Token).AsTask();
+
+            // the token is a request; this is the limit - a handler ignoring it must not hold up the shutdown
+            if (timeout == Timeout.InfiniteTimeSpan)
+                await deactivating.ConfigureAwait(false);
+            else
+                await deactivating.WaitAsync(timeout + TimeSpan.FromSeconds(1), TimeProvider.System).ConfigureAwait(false); // wall-clock, like CallTimeout
+        }
+        catch (TimeoutException)
+        {
+            finished = false;
+            this.Logger.LogError("Actor {Actor} did not finish OnDeactivateAsync within {Timeout} - letting it go without saving", this, this.System.Options.DeactivationTimeout);
         }
         catch (Exception ex)
         {
             this.Logger.LogError(ex, "Actor {Actor} failed in OnDeactivateAsync", this);
         }
 
-        if (this.autoSave != AutoSaveMode.None && !this.discardState)
+        // a handler still running may be halfway through changing the state - better the last saved copy than that
+        if (finished && this.autoSave != AutoSaveMode.None && !this.discardState)
         {
             try
             {
@@ -631,6 +703,26 @@ sealed class ActorActivation
     }
 
 
+    void DisposeTimersAndSubscriptions()
+    {
+        lock (this.timers)
+        {
+            foreach (var timer in this.timers.ToArray())
+                timer.Dispose();
+        }
+
+        // a subscription untracks itself as it is disposed, so not over the live list
+        IDisposable[] subscriptions;
+        lock (this.subscriptions)
+        {
+            subscriptions = [.. this.subscriptions];
+            this.subscriptions.Clear();
+        }
+        foreach (var sub in subscriptions)
+            sub.Dispose();
+    }
+
+
     // activation and deactivation run as turns of their own, on the actor's scheduler like every other turn
     async ValueTask RunOnSchedulerAsync(Func<CancellationToken, ValueTask> work, CancellationToken cancellationToken)
     {
@@ -639,6 +731,7 @@ sealed class ActorActivation
         {
             this.running.Add(node);
             this.exclusiveTurn = node;
+            this.lifecycleTurn = node;
         }
 
         try
@@ -655,6 +748,8 @@ sealed class ActorActivation
             {
                 this.running.Remove(node);
                 this.exclusiveTurn = null;
+                if (ReferenceEquals(this.lifecycleTurn, node))
+                    this.lifecycleTurn = null;
             }
         }
     }
@@ -686,6 +781,8 @@ sealed class ActorActivation
         {
             this.Dequeued(item);
             item.Fail(error);
+            if (item.IsOneWay)
+                this.System.DeadLetter(this.Registration, this.Id, item, error);
         }
     }
 

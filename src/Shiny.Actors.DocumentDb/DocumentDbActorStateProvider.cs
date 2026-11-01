@@ -7,12 +7,20 @@ namespace Shiny.Actors.DocumentDb;
 
 
 /// <summary>
-/// Actor state as documents in any Shiny.DocumentDb store. The document version is the ETag: an insert expects
-/// nothing to exist, and every update and clear is conditional on the version that was read.
+/// Actor state as documents in any Shiny.DocumentDb store. The ETag is the document's version plus its generation: an
+/// insert expects nothing to exist, and every update and clear is conditional on the version that was read.
 /// </summary>
-public sealed class DocumentDbActorStateProvider(IDocumentStore store) : IActorStateProvider
+/// <remarks>
+/// <para>A clear keeps a tombstone rather than deleting, so the version keeps counting up through clears - an ETag
+/// from before a clear never matches again. A tombstone reads as "nothing stored": a write with a null ETag takes it
+/// over (conditionally on its version), and so does a write with the ETag the clear returned.</para>
+/// <para>Remove old tombstones with <see cref="PurgeTombstonesAsync"/>. A state created again afterwards gets a new
+/// generation, so its ETags still never repeat one handed out before the purge.</para>
+/// </remarks>
+public sealed class DocumentDbActorStateProvider(IDocumentStore store, TimeProvider? timeProvider = null) : IActorStateProvider
 {
     static JsonTypeInfo<ActorStateDocument> Info => ActorDocumentsJsonContext.Default.ActorStateDocument;
+    readonly TimeProvider time = timeProvider ?? TimeProvider.System;
 
 
     public async ValueTask<StoredState<TState>> ReadAsync<TState>(ActorStateKey key, JsonTypeInfo<TState> typeInfo, CancellationToken cancellationToken) where TState : class
@@ -22,7 +30,7 @@ public sealed class DocumentDbActorStateProvider(IDocumentStore store) : IActorS
             return default;
 
         var state = document.Data is { } data ? data.Deserialize(typeInfo) : null;
-        return new(state, ETag(document.Version));
+        return new(state, ETag(document));
     }
 
 
@@ -30,7 +38,7 @@ public sealed class DocumentDbActorStateProvider(IDocumentStore store) : IActorS
     {
         var document = Document(key, JsonSerializer.SerializeToElement(state, typeInfo));
         await this.SaveAsync(key, document, etag, cancellationToken).ConfigureAwait(false);
-        return ETag(document.Version);
+        return ETag(document);
     }
 
 
@@ -38,40 +46,87 @@ public sealed class DocumentDbActorStateProvider(IDocumentStore store) : IActorS
     {
         if (etag is null)
         {
-            // "nothing is stored" - true unless someone else wrote meanwhile
+            // "nothing is stored" - true for no document or a tombstone, unless someone else wrote meanwhile
             var current = await store.Get(Id(key), Info, cancellationToken).ConfigureAwait(false);
-            return current is null ? null : throw new ActorStateConflictException(key, null, ETag(current.Version));
+            if (current is null)
+                return null;
+
+            return current.Data is null ? ETag(current) : throw new ActorStateConflictException(key, null, ETag(current));
         }
 
         var tombstone = Document(key, null);
+        tombstone.ClearedAt = this.time.GetUtcNow().ToUniversalTime();
         await this.SaveAsync(key, tombstone, etag, cancellationToken).ConfigureAwait(false);
-        return ETag(tombstone.Version);
+        return ETag(tombstone);
+    }
+
+
+    /// <summary>
+    /// Deletes the tombstones of states cleared before <paramref name="clearedBefore"/>, to keep the store from growing
+    /// with actors that are gone. ETags stay unique afterwards (see the remarks on the class); a writer still holding
+    /// the tombstone's ETag gets a conflict and reloads. A tombstone written to between the query and the delete can
+    /// be lost on stores without a set-based delete (IndexedDB), so keep the cutoff well in the past - hours or days.
+    /// </summary>
+    /// <returns>How many tombstones were removed.</returns>
+    public async Task<int> PurgeTombstonesAsync(DateTimeOffset clearedBefore, CancellationToken cancellationToken = default)
+    {
+        var cutoff = clearedBefore.ToUniversalTime();
+        return await store.Query(Info)
+            .Where(d => d.ClearedAt != null && d.ClearedAt < cutoff)
+            .ExecuteDelete(cancellationToken)
+            .ConfigureAwait(false);
     }
 
 
     async ValueTask SaveAsync(ActorStateKey key, ActorStateDocument document, string? etag, CancellationToken cancellationToken)
     {
+        var current = await store.Get(document.Id, Info, cancellationToken).ConfigureAwait(false);
         if (etag is null)
         {
-            try
+            if (current is null)
             {
-                await store.Insert(document, Info, cancellationToken).ConfigureAwait(false);
+                await this.InsertAsync(key, document, cancellationToken).ConfigureAwait(false);
                 return;
             }
-            catch (InvalidOperationException)
-            {
-                // a duplicate insert - report it as the conflict it is; anything else is a real failure
-                var current = await store.Get(document.Id, Info, cancellationToken).ConfigureAwait(false);
-                if (current is null)
-                    throw;
 
-                throw new ActorStateConflictException(key, null, ETag(current.Version));
-            }
+            // a tombstone is "nothing stored" - take it over, conditionally on the version just read
+            if (current.Data is not null)
+                throw new ActorStateConflictException(key, null, ETag(current));
+
+            await this.UpdateAsync(key, document, current.Generation, current.Version, null, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
-        if (!int.TryParse(etag, NumberStyles.None, CultureInfo.InvariantCulture, out var version))
-            throw new ActorStateConflictException(key, etag, null);
+        // an ETag of another generation (or none stored) is from a document that no longer exists
+        if (!TryParse(etag, out var version, out var generation) || current is null || current.Generation != generation)
+            throw new ActorStateConflictException(key, etag, current is null ? null : ETag(current));
 
+        await this.UpdateAsync(key, document, generation, version, etag, cancellationToken).ConfigureAwait(false);
+    }
+
+
+    async ValueTask InsertAsync(ActorStateKey key, ActorStateDocument document, CancellationToken cancellationToken)
+    {
+        document.Generation = Guid.NewGuid().ToString("N");
+        try
+        {
+            await store.Insert(document, Info, cancellationToken).ConfigureAwait(false);
+        }
+        catch (InvalidOperationException)
+        {
+            // a duplicate insert - report it as the conflict it is; anything else is a real failure
+            var current = await store.Get(document.Id, Info, cancellationToken).ConfigureAwait(false);
+            if (current is null)
+                throw;
+
+            throw new ActorStateConflictException(key, null, ETag(current));
+        }
+    }
+
+
+    async ValueTask UpdateAsync(ActorStateKey key, ActorStateDocument document, string generation, int version, string? etag, CancellationToken cancellationToken)
+    {
+        document.Generation = generation;
         document.Version = version;
         try
         {
@@ -79,7 +134,16 @@ public sealed class DocumentDbActorStateProvider(IDocumentStore store) : IActorS
         }
         catch (ConcurrencyException ex)
         {
-            throw new ActorStateConflictException(key, etag, ex.ActualVersion is { } actual ? ETag(actual) : null);
+            throw new ActorStateConflictException(key, etag, ex.ActualVersion is { } actual ? ETag(actual, generation) : null);
+        }
+        catch (InvalidOperationException)
+        {
+            // gone (a purged tombstone, or deleted under us) - the version we hold is stale; anything else is a real failure
+            var current = await store.Get(document.Id, Info, cancellationToken).ConfigureAwait(false);
+            if (current is not null && current.Generation == generation && current.Version == version)
+                throw;
+
+            throw new ActorStateConflictException(key, etag, current is null ? null : ETag(current));
         }
     }
 
@@ -94,13 +158,26 @@ public sealed class DocumentDbActorStateProvider(IDocumentStore store) : IActorS
     };
 
 
-    internal static string Id(ActorStateKey key) => $"{key.ActorName}/{key.StateName}/{key.ActorId}";
+    internal static string Id(ActorStateKey key) => ActorDocumentIds.Join(key.ActorName, key.StateName, key.ActorId);
 
-    static string ETag(int version) => version.ToString(CultureInfo.InvariantCulture);
+    static string ETag(ActorStateDocument document) => ETag(document.Version, document.Generation);
+
+    static string ETag(int version, string generation) => $"{version.ToString(CultureInfo.InvariantCulture)}-{generation}";
+
+    static bool TryParse(string etag, out int version, out string generation)
+    {
+        var dash = etag.IndexOf('-', StringComparison.Ordinal);
+        generation = dash < 0 ? "" : etag[(dash + 1)..];
+        return int.TryParse(dash < 0 ? etag : etag.AsSpan(0, dash), NumberStyles.None, CultureInfo.InvariantCulture, out version) && dash > 0;
+    }
 }
 
 
 /// <summary>Reminders as documents - one per reminder, keyed by actor name, actor id and reminder name.</summary>
+/// <remarks>
+/// <see cref="GetAllAsync"/> reads every reminder: the actor system loads the table once at startup and keeps it in
+/// memory (that is how it arms its timer for the next due one), so a due-before query would save nothing.
+/// </remarks>
 public sealed class DocumentDbActorReminderStore(IDocumentStore store) : IActorReminderStore
 {
     static JsonTypeInfo<ActorReminderDocument> Info => ActorDocumentsJsonContext.Default.ActorReminderDocument;
@@ -146,7 +223,7 @@ public sealed class DocumentDbActorReminderStore(IDocumentStore store) : IActorR
         => await store.Remove<ActorReminderDocument>(Id(reminder), cancellationToken).ConfigureAwait(false);
 
 
-    static string Id(ActorReminder reminder) => $"{reminder.ActorName}/{reminder.ActorId}/{reminder.Name}";
+    static string Id(ActorReminder reminder) => ActorDocumentIds.Join(reminder.ActorName, reminder.ActorId, reminder.Name);
 }
 
 

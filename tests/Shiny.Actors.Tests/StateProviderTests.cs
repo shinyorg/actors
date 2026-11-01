@@ -133,6 +133,24 @@ public class StateProviderTests : IDisposable
 
     [Theory]
     [MemberData(nameof(Stores.Kinds), MemberType = typeof(Stores))]
+    public async Task An_ETag_From_Before_A_Clear_Never_Matches_Again(string kind)
+    {
+        var (provider, _) = this.stores.Create(kind);
+        var first = await provider.WriteAsync(Key, new CounterState { Count = 1 }, Info, null, Ct);
+        var stale = await provider.WriteAsync(Key, new CounterState { Count = 2 }, Info, first, Ct);
+        await provider.ClearAsync(Key, stale, Ct);
+
+        // as many writes as before the clear: a per-key counter that restarted would hand out the same ETag again
+        var again = await provider.WriteAsync(Key, new CounterState { Count = 10 }, Info, null, Ct);
+        await provider.WriteAsync(Key, new CounterState { Count = 20 }, Info, again, Ct);
+
+        await Assert.ThrowsAsync<ActorStateConflictException>(() => provider.WriteAsync(Key, new CounterState(), Info, stale, Ct).AsTask());
+        Assert.Equal(20, (await provider.ReadAsync(Key, Info, Ct)).State!.Count);
+    }
+
+
+    [Theory]
+    [MemberData(nameof(Stores.Kinds), MemberType = typeof(Stores))]
     public async Task Clears_Are_Version_Checked_Too(string kind)
     {
         var (provider, _) = this.stores.Create(kind);

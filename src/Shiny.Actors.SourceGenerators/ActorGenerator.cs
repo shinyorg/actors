@@ -25,7 +25,9 @@ public sealed class ActorGenerator : IIncrementalGenerator
     static readonly SymbolDisplayFormat TypeFormat = SymbolDisplayFormat.FullyQualifiedFormat
         .AddMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier);
 
-    static readonly SymbolDisplayFormat TypeOfFormat = SymbolDisplayFormat.FullyQualifiedFormat;
+    // tuples as ValueTuple<...>: element names are not part of the type, so they must not leak into wire keys
+    static readonly SymbolDisplayFormat TypeOfFormat = SymbolDisplayFormat.FullyQualifiedFormat
+        .AddMiscellaneousOptions(SymbolDisplayMiscellaneousOptions.ExpandValueTuple);
 
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
@@ -133,14 +135,25 @@ public sealed class ActorGenerator : IIncrementalGenerator
                 }
 
                 var parameters = method.Parameters
-                    .Select(p => new ParameterModel(
-                        p.Type.ToDisplayString(TypeFormat),
-                        p.Type.ToDisplayString(TypeOfFormat),
-                        "@" + p.Name,
-                        p.Type.ToDisplayString() == "System.Threading.CancellationToken"
-                    ))
+                    .Select(p =>
+                    {
+                        var token = IsCancellationToken(p.Type, out var nullableToken);
+                        return new ParameterModel(
+                            p.Type.ToDisplayString(TypeFormat),
+                            p.Type.ToDisplayString(TypeOfFormat),
+                            "@" + p.Name,
+                            token,
+                            nullableToken,
+                            AcceptsNull(p.Type, p.NullableAnnotation),
+                            !token && DeclaredInSource(p.Type, 0)
+                        );
+                    })
                     .ToEquatable();
 
+                if (oneWay && parameters.Any(p => p.IsCancellationToken))
+                    diagnostics.Add(DiagnosticInfo.Create(Diagnostics.OneWayCancellationToken, memberLocation, method.Name));
+
+                var result = kind is ReturnKind.TaskOfT or ReturnKind.ValueTaskOfT ? ((INamedTypeSymbol)method.ReturnType).TypeArguments[0] : null;
                 methods.Add(new MethodModel(
                     declaring,
                     method.Name,
@@ -152,7 +165,9 @@ public sealed class ActorGenerator : IIncrementalGenerator
                     parameters,
                     oneWay,
                     HasAttribute(method, "Shiny.Actors.AlwaysInterleaveAttribute"),
-                    HasAttribute(method, "Shiny.Actors.ReadOnlyAttribute")
+                    HasAttribute(method, "Shiny.Actors.ReadOnlyAttribute"),
+                    result is not null && DeclaredInSource(result, 0),
+                    LocationInfo.From(memberLocation)
                 ));
             }
         }
@@ -162,10 +177,15 @@ public sealed class ActorGenerator : IIncrementalGenerator
             .Select(m => methods.Count(x => x.Name == m.Name) == 1
                 ? m
                 : m with { Key = $"{m.Name}({string.Join(",", m.Parameters.Where(p => !p.IsCancellationToken).Select(p => p.TypeOf.Replace("global::", "")))})" })
-            .ToEquatable();
+            .ToList();
+
+        // Foo(int) and Foo(int, CancellationToken), or Foo() inherited from two interfaces: the contract could not tell them apart
+        foreach (var group in keyed.GroupBy(m => m.Key).Where(g => g.Count() > 1))
+            foreach (var duplicate in group.Skip(1))
+                diagnostics.Add(DiagnosticInfo.Create(Diagnostics.DuplicateWireKey, duplicate.Location ?? LocationInfo.From(location), duplicate.Name, symbol.Name, duplicate.Key));
 
         var wireName = GetAttributeString(symbol, "Shiny.Actors.ActorNameAttribute") ?? symbol.ToDisplayString();
-        return new InterfaceModel(fullName, wireName, SafeName(fullName) + "_ActorProxy", keyed, diagnostics.ToEquatable());
+        return new InterfaceModel(fullName, wireName, SafeName(fullName) + "_ActorProxy", keyed.ToEquatable(), diagnostics.ToEquatable(), LocationInfo.From(location));
     }
 
 
@@ -231,10 +251,7 @@ public sealed class ActorGenerator : IIncrementalGenerator
 
             var keyed = p.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "Microsoft.Extensions.DependencyInjection.FromKeyedServicesAttribute");
             var key = keyed is { ConstructorArguments.Length: > 0 } ? keyed.ConstructorArguments[0].ToCSharpString() : null;
-            string? literal = null;
-            if (p.HasExplicitDefaultValue && p.Type.IsValueType)
-                literal = p.ExplicitDefaultValue is null ? "default" : SymbolDisplay.FormatPrimitive(p.ExplicitDefaultValue, quoteStrings: true, useHexadecimalNumbers: false);
-
+            var literal = p.HasExplicitDefaultValue ? FormatDefault(p.Type, p.ExplicitDefaultValue) : null;
             var optional = p.HasExplicitDefaultValue || p.NullableAnnotation == NullableAnnotation.Annotated;
             return new CtorParameterModel(p.Type.ToDisplayString(TypeOfFormat), key, optional, literal);
         }).ToEquatable();
@@ -287,7 +304,7 @@ public sealed class ActorGenerator : IIncrementalGenerator
             GetAttributeString(symbol, "Shiny.Actors.StateProviderAttribute"),
             ctorParameters,
             diagnostics.ToEquatable(),
-            location,
+            LocationInfo.From(location),
             true,
             symbol.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "Shiny.Actors.ReentrantAttribute"),
             symbol.GetAttributes().FirstOrDefault(a => a.AttributeClass?.ToDisplayString() == "Shiny.Actors.AutoSaveAttribute") is { } autoSave
@@ -301,7 +318,7 @@ public sealed class ActorGenerator : IIncrementalGenerator
 
 
     static ActorModel Invalid(string fullName, List<DiagnosticInfo> diagnostics, Location location)
-        => new(fullName, fullName, default, default, null, false, null, default, diagnostics.ToEquatable(), location, false, false, null);
+        => new(fullName, fullName, default, default, null, false, null, default, diagnostics.ToEquatable(), LocationInfo.From(location), false, false, null);
 
 
     static ContextModel? GetContext(GeneratorAttributeSyntaxContext ctx)
@@ -311,12 +328,56 @@ public sealed class ActorGenerator : IIncrementalGenerator
         if (!DerivesFrom(symbol, "System.Text.Json.Serialization.JsonSerializerContext"))
             return null;
 
-        var types = ctx.Attributes
+        var declared = ctx.Attributes
             .Where(a => a.ConstructorArguments.Length > 0 && a.ConstructorArguments[0].Value is ITypeSymbol)
-            .Select(a => ((ITypeSymbol)a.ConstructorArguments[0].Value!).ToDisplayString(TypeOfFormat))
-            .ToEquatable();
+            .Select(a => (ITypeSymbol)a.ConstructorArguments[0].Value!)
+            .ToList();
 
-        return new ContextModel(symbol.ToDisplayString(TypeOfFormat), types);
+        // the context also generates metadata for every type its declared types reach through their members
+        var reachable = new HashSet<string>();
+        foreach (var type in declared)
+            Reach(type, reachable);
+
+        return new ContextModel(
+            symbol.ToDisplayString(TypeOfFormat),
+            declared.Select(x => x.ToDisplayString(TypeOfFormat)).ToEquatable(),
+            reachable.OrderBy(x => x, System.StringComparer.Ordinal).ToEquatable()
+        );
+    }
+
+
+    static void Reach(ITypeSymbol type, HashSet<string> seen)
+    {
+        if (seen.Count > 2000 || !seen.Add(type.ToDisplayString(TypeOfFormat)))
+            return;
+
+        switch (type)
+        {
+            case IArrayTypeSymbol array:
+                Reach(array.ElementType, seen);
+                return;
+
+            case INamedTypeSymbol named:
+                foreach (var argument in named.TypeArguments)
+                    Reach(argument, seen);
+
+                if (named.SpecialType != SpecialType.None || !named.Locations.Any(x => x.IsInSource))
+                    return; // framework types: their type arguments matter, their members do not
+
+                for (var t = named; t is not null && t.SpecialType != SpecialType.System_Object; t = t.BaseType)
+                {
+                    foreach (var member in t.GetMembers())
+                    {
+                        if (member.IsStatic || member.DeclaredAccessibility != Accessibility.Public)
+                            continue;
+                        if (member is IPropertySymbol { IsIndexer: false } property)
+                            Reach(property.Type, seen);
+                        else if (member is IFieldSymbol field)
+                            Reach(field.Type, seen);
+                    }
+                }
+                return;
+        }
     }
 
     #endregion
@@ -333,8 +394,16 @@ public sealed class ActorGenerator : IIncrementalGenerator
         foreach (var diagnostic in ifaces.SelectMany(x => x.Diagnostics).Concat(classes.SelectMany(x => x.Diagnostics)))
             spc.ReportDiagnostic(diagnostic.ToDiagnostic());
 
-        var proxies = ifaces.Where(x => x.Diagnostics.Length == 0).ToList();
+        var proxies = ifaces.Where(x => !x.Diagnostics.Any(d => d.IsError)).ToList();
         var valid = classes.Where(x => x.IsValid).ToList();
+
+        // remote callers and MapActors find a contract by its wire name - two can't share one
+        foreach (var group in proxies.GroupBy(x => x.WireName).Where(g => g.Count() > 1))
+        {
+            var list = group.ToList();
+            for (var i = 1; i < list.Count; i++)
+                spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.DuplicateWireName, list[i].Location?.ToLocation(), list[0].FullName.Replace("global::", ""), list[i].FullName.Replace("global::", ""), group.Key));
+        }
 
         foreach (var group in valid.SelectMany(a => a.Interfaces.Select(i => (Interface: i, Actor: a))).GroupBy(x => x.Interface).Where(g => g.Count() > 1))
         {
@@ -342,13 +411,13 @@ public sealed class ActorGenerator : IIncrementalGenerator
             var display = group.Key.Replace("global::", "");
             var shortName = display.Substring(display.LastIndexOf('.') + 1);
             foreach (var (_, actor) in group)
-                spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.DuplicateImplementation, actor.Location, group.Key.Replace("global::", ""), names, shortName));
+                spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.DuplicateImplementation, actor.Location?.ToLocation(), group.Key.Replace("global::", ""), names, shortName));
         }
 
         foreach (var group in valid.GroupBy(x => x.ActorName).Where(g => g.Count() > 1))
         {
             var list = group.ToList();
-            spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.DuplicateActorName, list[1].Location, list[0].FullName.Replace("global::", ""), list[1].FullName.Replace("global::", ""), group.Key));
+            spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.DuplicateActorName, list[1].Location?.ToLocation(), list[0].FullName.Replace("global::", ""), list[1].FullName.Replace("global::", ""), group.Key));
         }
 
         var stateContexts = new Dictionary<string, string>();
@@ -358,14 +427,29 @@ public sealed class ActorGenerator : IIncrementalGenerator
                     stateContexts[type] = context.Key;
 
         foreach (var actor in valid.Where(a => a.StateType is not null && !a.OverridesStateTypeInfo && !stateContexts.ContainsKey(a.StateType!)))
-            spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.MissingStateMetadata, actor.Location, actor.StateType!.Replace("global::", ""), actor.FullName.Replace("global::", "")));
+            spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.MissingStateMetadata, actor.Location?.ToLocation(), actor.StateType!.Replace("global::", ""), actor.FullName.Replace("global::", "")));
 
         foreach (var actor in valid.Where(a => a.EventType is not null && !a.OverridesEventTypeInfo && !stateContexts.ContainsKey(a.EventType!)))
-            spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.MissingStateMetadata, actor.Location, actor.EventType!.Replace("global::", ""), actor.FullName.Replace("global::", "")));
+            spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.MissingStateMetadata, actor.Location?.ToLocation(), actor.EventType!.Replace("global::", ""), actor.FullName.Replace("global::", "")));
 
         foreach (var actor in valid)
             foreach (var state in actor.CtorParameters.Where(p => p.StateType is not null && !stateContexts.ContainsKey(p.StateType!)))
-                spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.MissingStateMetadata, actor.Location, state.StateType!.Replace("global::", ""), actor.FullName.Replace("global::", "")));
+                spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.MissingStateMetadata, actor.Location?.ToLocation(), state.StateType!.Replace("global::", ""), actor.FullName.Replace("global::", "")));
+
+        // what a remote call needs metadata for: everything any context here reaches, plus the primitives Shiny.Actors brings
+        var wireTypes = new HashSet<string>(contexts.SelectMany(x => x.Reachable));
+        foreach (var proxy in proxies)
+        {
+            foreach (var method in proxy.Methods)
+            {
+                var missing = method.Parameters.Where(p => p.CheckJson).Select(p => p.TypeOf).ToList();
+                if (method.CheckResultJson)
+                    missing.Add(method.ResultTypeOf!);
+
+                foreach (var type in missing.Distinct().Where(t => !wireTypes.Contains(t) && !wireTypes.Contains(t.TrimEnd('?'))))
+                    spc.ReportDiagnostic(Diagnostic.Create(Diagnostics.MissingWireMetadata, method.Location?.ToLocation(), type.Replace("global::", ""), $"{proxy.FullName.Replace("global::", "")}.{method.Name}"));
+            }
+        }
 
         if (proxies.Count == 0 && valid.Count == 0)
             return;
@@ -430,29 +514,34 @@ public sealed class ActorGenerator : IIncrementalGenerator
         {
             var descriptor = $"M{index++}";
             var signature = string.Join(", ", method.Parameters.Select(p => $"{p.Type} {p.Name}"));
-            var token = method.Parameters.FirstOrDefault(p => p.IsCancellationToken)?.Name ?? "default";
-            var args = string.Join(", ", method.Parameters.Select(p => p.IsCancellationToken ? "__ct" : p.Name));
+            var token = Token(method);
+
+            // the lambda's own parameters must not shadow a method parameter of the same name
+            var actorVar = FreeName(method, "__actor");
+            var ctVar = FreeName(method, "__ct");
+            var args = string.Join(", ", method.Parameters.Select(p => p.IsCancellationToken ? ctVar : p.Name));
             var wireArgs = $"new object?[] {{ {string.Join(", ", method.Parameters.Where(p => !p.IsCancellationToken).Select(p => $"(object?){p.Name}"))} }}";
-            var call = $"__actor.{method.Name}({args})";
+            var call = $"{actorVar}.{Escape(method.Name)}({args})";
             var actorType = method.DeclaringInterface;
+            var lambda = $"({actorVar}, {ctVar}) => {Wrap(call, method)}";
 
             string body;
             if (method.OneWay)
             {
-                var tell = $"this.reference.Tell<{actorType}>({descriptor}, {wireArgs}, (__actor, __ct) => {Wrap(call, method)})";
+                var tell = $"this.reference.Tell<{actorType}>({descriptor}, {wireArgs}, {lambda})";
                 body = method.Kind == ReturnKind.Task ? $"{tell}.AsTask()" : tell;
             }
             else
             {
                 var ask = method.Kind is ReturnKind.TaskOfT or ReturnKind.ValueTaskOfT
-                    ? $"this.reference.Ask<{actorType}, {method.ResultType}>({descriptor}, {wireArgs}, (__actor, __ct) => {Wrap(call, method)}, {token})"
-                    : $"this.reference.Ask<{actorType}>({descriptor}, {wireArgs}, (__actor, __ct) => {Wrap(call, method)}, {token})";
+                    ? $"this.reference.Ask<{actorType}, {method.ResultType}>({descriptor}, {wireArgs}, {lambda}, {token})"
+                    : $"this.reference.Ask<{actorType}>({descriptor}, {wireArgs}, {lambda}, {token})";
 
                 body = method.Kind is ReturnKind.ValueTask or ReturnKind.ValueTaskOfT ? $"new({ask})" : ask;
             }
 
             sb.AppendLine();
-            sb.AppendLine($"        {method.ReturnType} {method.DeclaringInterface}.{method.Name}({signature})");
+            sb.AppendLine($"        {method.ReturnType} {method.DeclaringInterface}.{Escape(method.Name)}({signature})");
             sb.AppendLine($"            => {body};");
         }
         sb.AppendLine("    }");
@@ -466,8 +555,13 @@ public sealed class ActorGenerator : IIncrementalGenerator
         var types = string.Join(", ", wire.Select(p => $"typeof({p.TypeOf})"));
         var argIndex = 0;
         var args = string.Join(", ", method.Parameters.Select(p => p.IsCancellationToken ? "__ct" : $"({p.Type})__args[{argIndex++}]!"));
-        var call = $"(({method.DeclaringInterface})__actor).{method.Name}({args})";
+        var call = $"(({method.DeclaringInterface})__actor).{Escape(method.Name)}({args})";
         var returns = method.ResultTypeOf is null ? "null" : $"typeof({method.ResultTypeOf})";
+
+        // which wire arguments may be null - omitted when every one may, as for an assembly without nullable annotations
+        var nullable = wire.All(p => p.AcceptsNull)
+            ? ""
+            : $", new bool[] {{ {string.Join(", ", wire.Select(p => p.AcceptsNull ? "true" : "false"))} }}";
 
         var flags = new List<string>();
         if (method.OneWay) flags.Add("OneWay");
@@ -481,7 +575,7 @@ public sealed class ActorGenerator : IIncrementalGenerator
             ? $"static async (__actor, __args, __ct) => (object?)await {call}"
             : $"static async (__actor, __args, __ct) => {{ await {call}; return null; }}";
 
-        sb.AppendLine($"        internal static readonly global::Shiny.Actors.Remoting.ActorMethod M{index} = new({SymbolDisplay.FormatLiteral(method.Key, true)}, {SymbolDisplay.FormatLiteral(method.Name, true)}, new global::System.Type[] {{ {types} }}, {returns}, {flagExpr}, {invoker});");
+        sb.AppendLine($"        internal static readonly global::Shiny.Actors.Remoting.ActorMethod M{index} = new({SymbolDisplay.FormatLiteral(method.Key, true)}, {SymbolDisplay.FormatLiteral(method.Name, true)}, new global::System.Type[] {{ {types} }}, {returns}, {flagExpr}, {invoker}{nullable});");
     }
 
 
@@ -498,13 +592,17 @@ public sealed class ActorGenerator : IIncrementalGenerator
     {
         sb.AppendLine("    [global::System.CodeDom.Compiler.GeneratedCode(\"Shiny.Actors.SourceGenerators\", \"1.0.0\")]");
         sb.AppendLine("    [global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]");
-        sb.AppendLine($"    internal sealed class {name} : {model.FullName}, global::Shiny.Actors.Remoting.IRemoteActorProxy");
+        sb.AppendLine($"    internal sealed class {name} : {model.FullName}, global::Shiny.Actors.Remoting.IRemoteActorProxy, global::System.IEquatable<{name}>");
         sb.AppendLine("    {");
         sb.AppendLine("        readonly global::Shiny.Actors.Remoting.RemoteActorReference reference;");
         sb.AppendLine();
         sb.AppendLine($"        public {name}(global::Shiny.Actors.Remoting.RemoteActorReference reference) => this.reference = reference;");
         sb.AppendLine();
         sb.AppendLine("        global::Shiny.Actors.Remoting.RemoteActorReference global::Shiny.Actors.Remoting.IRemoteActorProxy.Reference => this.reference;");
+        sb.AppendLine();
+        sb.AppendLine($"        public bool Equals({name}? other) => other is not null && this.reference.Equals(other.reference);");
+        sb.AppendLine($"        public override bool Equals(object? obj) => this.Equals(obj as {name});");
+        sb.AppendLine("        public override int GetHashCode() => this.reference.GetHashCode();");
         sb.AppendLine("        public override string ToString() => this.reference.ToString();");
 
         var index = 0;
@@ -512,7 +610,7 @@ public sealed class ActorGenerator : IIncrementalGenerator
         {
             var descriptor = $"{localName}.M{index++}";
             var signature = string.Join(", ", method.Parameters.Select(p => $"{p.Type} {p.Name}"));
-            var token = method.Parameters.FirstOrDefault(p => p.IsCancellationToken)?.Name ?? "default";
+            var token = Token(method);
             var args = string.Join(", ", method.Parameters.Where(p => !p.IsCancellationToken).Select(p => $"(object?){p.Name}"));
 
             var invoke = method.Kind is ReturnKind.TaskOfT or ReturnKind.ValueTaskOfT
@@ -522,7 +620,7 @@ public sealed class ActorGenerator : IIncrementalGenerator
             var body = method.Kind is ReturnKind.ValueTask or ReturnKind.ValueTaskOfT ? $"new({invoke})" : invoke;
 
             sb.AppendLine();
-            sb.AppendLine($"        {method.ReturnType} {method.DeclaringInterface}.{method.Name}({signature})");
+            sb.AppendLine($"        {method.ReturnType} {method.DeclaringInterface}.{Escape(method.Name)}({signature})");
             sb.AppendLine($"            => {body};");
         }
         sb.AppendLine("    }");
@@ -646,6 +744,80 @@ public sealed class ActorGenerator : IIncrementalGenerator
             return named.Name == "Task" ? ReturnKind.TaskOfT : ReturnKind.ValueTaskOfT;
         }
         return null;
+    }
+
+
+    // CancellationToken? is a token too - it must never be sent as an argument
+    static bool IsCancellationToken(ITypeSymbol type, out bool nullable)
+    {
+        var inner = type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } n ? n.TypeArguments[0] : type;
+        var isToken = inner.ToDisplayString() == "System.Threading.CancellationToken";
+        nullable = isToken && !SymbolEqualityComparer.Default.Equals(inner, type);
+        return isToken;
+    }
+
+
+    // what the proxy hands the mailbox as the caller's token
+    static string Token(MethodModel method)
+        => method.Parameters.FirstOrDefault(p => p.IsCancellationToken) is { } token
+            ? token.IsNullableToken ? $"{token.Name}.GetValueOrDefault()" : token.Name
+            : "default";
+
+
+    static bool AcceptsNull(ITypeSymbol type, NullableAnnotation annotation)
+        => type.IsValueType
+            ? type.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T
+            : annotation != NullableAnnotation.NotAnnotated; // oblivious code gets the benefit of the doubt
+
+
+    // whether the type is, or is built from, one declared in this compilation - and so needs this compilation's JSON metadata
+    static bool DeclaredInSource(ITypeSymbol type, int depth) => depth < 8 && type switch
+    {
+        IArrayTypeSymbol array => DeclaredInSource(array.ElementType, depth + 1),
+        INamedTypeSymbol named => named.Locations.Any(x => x.IsInSource) || named.TypeArguments.Any(x => DeclaredInSource(x, depth + 1)),
+        _ => false
+    };
+
+
+    static string Escape(string identifier)
+        => SyntaxFacts.GetKeywordKind(identifier) != SyntaxKind.None ? "@" + identifier : identifier;
+
+
+    static string FreeName(MethodModel method, string name)
+    {
+        while (method.Parameters.Any(p => p.Name.Substring(1) == name))
+            name += "_";
+        return name;
+    }
+
+
+    /// <summary>A C# expression for a constructor parameter's default, or null to resolve it from the container.</summary>
+    static string? FormatDefault(ITypeSymbol type, object? value)
+    {
+        if (value is null)
+            return type.IsValueType ? "default" : null; // a reference with a null default is an optional service
+
+        var target = type.ToDisplayString(TypeOfFormat);
+        var underlying = type is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } n ? n.TypeArguments[0] : type;
+
+        // enums arrive as their underlying constant; decimal, float and double need suffixes (and names for NaN and infinities)
+        var literal = value switch
+        {
+            float f when float.IsNaN(f) => "global::System.Single.NaN",
+            float f when float.IsPositiveInfinity(f) => "global::System.Single.PositiveInfinity",
+            float f when float.IsNegativeInfinity(f) => "global::System.Single.NegativeInfinity",
+            float f => f.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "F",
+            double d when double.IsNaN(d) => "global::System.Double.NaN",
+            double d when double.IsPositiveInfinity(d) => "global::System.Double.PositiveInfinity",
+            double d when double.IsNegativeInfinity(d) => "global::System.Double.NegativeInfinity",
+            double d => d.ToString("R", System.Globalization.CultureInfo.InvariantCulture) + "D",
+            decimal m => m.ToString(System.Globalization.CultureInfo.InvariantCulture) + "M",
+            _ => SymbolDisplay.FormatPrimitive(value, quoteStrings: true, useHexadecimalNumbers: false)
+        };
+
+        return underlying.TypeKind == TypeKind.Enum || type.IsValueType
+            ? $"({target})({literal})"
+            : literal;
     }
 
 

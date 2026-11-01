@@ -18,8 +18,27 @@ public sealed class ActorSystemOptions
     /// <summary>Auto-save for actors without an <see cref="AutoSaveAttribute"/>. Default: <see cref="AutoSaveMode.None"/>.</summary>
     public AutoSaveMode DefaultAutoSave { get; set; } = AutoSaveMode.None;
 
-    /// <summary>How long <see cref="Actor.OnDeactivateAsync"/> gets before its token is cancelled. Default: 30 seconds.</summary>
+    /// <summary>
+    /// How long <see cref="Actor.OnDeactivateAsync"/> gets. Its token is cancelled then, and the actor is let go
+    /// without waiting any longer - a stuck handler can't hold up shutdown. Default: 30 seconds.
+    /// </summary>
     public TimeSpan DeactivationTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// How long a caller waits for an actor method to finish, queueing included, before it gets a
+    /// <see cref="TimeoutException"/> (the call's token is cancelled too). Covers what deadlock detection can't see.
+    /// <see cref="Timeout.InfiniteTimeSpan"/> waits forever. Measured on the real clock, not <see cref="TimeProvider"/>,
+    /// so advancing a fake clock in a test doesn't time out calls in flight. Default: 30 seconds.
+    /// </summary>
+    public TimeSpan CallTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// After an actor fails to activate twice in a row, calls to it fail straight away with the last error for this
+    /// long, doubling with each further failure up to 32 times - so a broken actor isn't rebuilt (and its state
+    /// re-read) on every call. A single failure is always retried on the next call. <see cref="TimeSpan.Zero"/>
+    /// turns it off. Default: 1 second.
+    /// </summary>
+    public TimeSpan ActivationRetryBackoff { get; set; } = TimeSpan.FromSeconds(1);
 
     /// <summary>
     /// 0 (default) is unbounded. A bounded mailbox makes callers wait for room - back pressure instead of memory growth.
@@ -50,6 +69,15 @@ public sealed class ActorSystemOptions
     internal List<IActorCallFilter> CallFilters { get; } = [];
     internal Dictionary<Type, int> DurableStreams { get; } = [];
     internal List<IActorReminderObserver> ReminderObservers { get; } = [];
+    internal List<IActorDeadLetterObserver> DeadLetterObservers { get; } = [];
+
+
+    /// <summary>Told about one-way calls that failed or could not be delivered. <see cref="IActorDeadLetterObserver"/> services are added too.</summary>
+    public ActorSystemOptions AddDeadLetterObserver(IActorDeadLetterObserver observer)
+    {
+        this.DeadLetterObservers.Add(observer);
+        return this;
+    }
 
 
     /// <summary>Mirrors reminders somewhere else (an OS scheduler). <see cref="IActorReminderObserver"/> services are added too.</summary>

@@ -14,18 +14,35 @@ namespace Shiny.Actors.Remoting;
 /// </summary>
 /// <example>
 /// <code>
-/// var actors = new RemoteActorSystem(new HttpClient { BaseAddress = new("http://192.168.1.20:8080/actors/") });
+/// using var actors = new RemoteActorSystem(new Uri("http://192.168.1.20:8080/actors/"));
 /// await actors.Get&lt;ICounter&gt;("bob").Increment();
 /// </code>
 /// </example>
-public sealed class RemoteActorSystem : IActorSystem
+public sealed class RemoteActorSystem : IActorSystem, IDisposable
 {
     readonly IActorTransport transport;
     readonly ILogger logger;
+    readonly HttpClient? ownedHttpClient;
+    TimeSpan? callTimeout;
 
 
+    /// <summary>Calls through a caller-owned <see cref="HttpClient"/>, whose <see cref="HttpClient.BaseAddress"/> is the server's actor prefix.</summary>
     public RemoteActorSystem(HttpClient httpClient, ILoggerFactory? loggerFactory = null)
         : this(new HttpActorTransport(httpClient), loggerFactory) { }
+
+
+    /// <summary>Calls the actor server at <paramref name="baseAddress"/> (its actor prefix) through an HttpClient this system owns and disposes.</summary>
+    public RemoteActorSystem(Uri baseAddress, ILoggerFactory? loggerFactory = null)
+        : this(new HttpClient { BaseAddress = baseAddress }, loggerFactory, ownsHttpClient: true) { }
+
+
+    /// <param name="ownsHttpClient">True to dispose <paramref name="httpClient"/> with this system.</param>
+    public RemoteActorSystem(HttpClient httpClient, ILoggerFactory? loggerFactory, bool ownsHttpClient)
+        : this(new HttpActorTransport(httpClient), loggerFactory)
+    {
+        if (ownsHttpClient)
+            this.ownedHttpClient = httpClient;
+    }
 
 
     public RemoteActorSystem(IActorTransport transport, ILoggerFactory? loggerFactory = null)
@@ -33,6 +50,27 @@ public sealed class RemoteActorSystem : IActorSystem
         this.transport = transport;
         this.logger = (loggerFactory ?? NullLoggerFactory.Instance).CreateLogger("Shiny.Actors.Remote");
     }
+
+
+    /// <summary>
+    /// How long a call may take before it fails with <see cref="TimeoutException"/> - per call, independent of
+    /// <see cref="HttpClient.Timeout"/> (which also surfaces as a TimeoutException). Null (the default) leaves it to the
+    /// transport. Stream subscriptions are long-lived and never time out.
+    /// </summary>
+    public TimeSpan? CallTimeout
+    {
+        get => this.callTimeout;
+        set
+        {
+            if (value is { } t && t <= TimeSpan.Zero && t != Timeout.InfiniteTimeSpan)
+                throw new ArgumentOutOfRangeException(nameof(value), "A call timeout must be positive.");
+            this.callTimeout = value;
+        }
+    }
+
+
+    /// <summary>Disposes the HttpClient when this system created it (or was given ownership of it).</summary>
+    public void Dispose() => this.ownedHttpClient?.Dispose();
 
 
     public TActor Get<TActor>(string id) where TActor : IActor
@@ -54,7 +92,7 @@ public sealed class RemoteActorSystem : IActorSystem
                 "and declared in a project that references Shiny.Actors."
             );
 
-        return (TActor)proxy(new RemoteActorReference(this.transport, description, id));
+        return (TActor)proxy(new RemoteActorReference(this, this.transport, description, id));
     }
 
 
@@ -68,12 +106,14 @@ public sealed class RemoteActorSystem : IActorSystem
 
 /// <summary>The address behind a generated remote proxy. Generated code calls this.</summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
-public sealed class RemoteActorReference
+public sealed class RemoteActorReference : IEquatable<RemoteActorReference>
 {
+    readonly RemoteActorSystem system;
     readonly IActorTransport transport;
 
-    internal RemoteActorReference(IActorTransport transport, ActorContract contract, string id)
+    internal RemoteActorReference(RemoteActorSystem system, IActorTransport transport, ActorContract contract, string id)
     {
+        this.system = system;
         this.transport = transport;
         this.Contract = contract;
         this.Id = id;
@@ -98,10 +138,28 @@ public sealed class RemoteActorReference
     async ValueTask<byte[]?> SendAsync(ActorMethod method, object?[] arguments, CancellationToken cancellationToken)
     {
         using var activity = ActorTelemetry.StartCall(this.Contract.Name, method.Name, this.Contract.Name, this.Id, ActivityKind.Client, Activity.Current?.Context ?? default);
+        using var timeout = this.system.CallTimeout is { } after && after != Timeout.InfiniteTimeSpan
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        timeout?.CancelAfter(this.system.CallTimeout!.Value);
+
         try
         {
             var body = ActorWire.WriteArguments(method, arguments);
-            return await this.transport.InvokeAsync(this.Contract, this.Id, method, body, ActorRequestContext.Current, cancellationToken).ConfigureAwait(false);
+            return await this.transport.InvokeAsync(this.Contract, this.Id, method, body, ActorRequestContext.Current, timeout?.Token ?? cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && (timeout?.IsCancellationRequested == true || ex.InnerException is TimeoutException))
+        {
+            // our CallTimeout, or HttpClient.Timeout (a TaskCanceledException wrapping a TimeoutException) - not the caller cancelling
+            var timedOut = new TimeoutException($"'{this.Contract.Name}/{this.Id}' did not answer '{method.Key}' in time.", ex);
+            activity.Failed(timedOut);
+            throw timedOut;
+        }
+        catch (RemoteActorException ex)
+        {
+            ex.FromRemote = true; // a server further along, if this is inside a served call - see ActorDispatcher
+            activity.Failed(ex);
+            throw;
         }
         catch (Exception ex)
         {
@@ -109,6 +167,14 @@ public sealed class RemoteActorReference
             throw;
         }
     }
+
+
+    /// <summary>Same actor, same contract, through the same system.</summary>
+    public bool Equals(RemoteActorReference? other)
+        => other is not null && ReferenceEquals(other.system, this.system) && other.Contract.Name == this.Contract.Name && other.Id == this.Id;
+
+    public override bool Equals(object? obj) => this.Equals(obj as RemoteActorReference);
+    public override int GetHashCode() => HashCode.Combine(this.system, this.Contract.Name, this.Id);
 
     public override string ToString() => $"{this.Contract.Name}/{this.Id} (remote)";
 }

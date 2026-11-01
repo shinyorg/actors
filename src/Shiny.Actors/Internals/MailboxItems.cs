@@ -34,6 +34,15 @@ abstract class MailboxItem
     /// <summary>Whether this item resets the idle clock.</summary>
     public virtual bool IsActivity => true;
 
+    /// <summary>Nobody waits on it - a failure goes to the dead-letter observers.</summary>
+    public virtual bool IsOneWay => false;
+
+    /// <summary>
+    /// Work for this actor <i>instance</i> (its own timer, its own stream subscription) rather than for the actor -
+    /// dropped when the instance goes, never handed to the next activation.
+    /// </summary>
+    public virtual bool BelongsToInstance => false;
+
     /// <summary>For telemetry: "ok", "error" or "cancelled" once executed.</summary>
     public string Outcome { get; protected set; } = "ok";
 
@@ -57,6 +66,9 @@ abstract class MailboxItem
 
     /// <summary>The actor could not run the item (activation failed, or the system shut down).</summary>
     public virtual void Fail(Exception exception) { }
+
+    /// <summary>Never queued - the caller already has the exception. Releases what the item holds.</summary>
+    public virtual void Abandon() { }
 
 
     /// <summary>Runs the call through the filters (when there are any and this is a method call), then auto-save.</summary>
@@ -155,6 +167,8 @@ sealed class AskItem<TActor, TResult> : MailboxItem where TActor : class
         this.tcs.TrySetException(exception);
         this.registration.Dispose();
     }
+
+    public override void Abandon() => this.registration.Dispose();
 }
 
 
@@ -183,12 +197,16 @@ sealed class AskItem<TActor>(Func<TActor, CancellationToken, ValueTask> call, Ca
     }
 
     public override void Fail(Exception exception) => this.inner.Fail(exception);
+
+    public override void Abandon() => this.inner.Abandon();
 }
 
 
 /// <summary>Fire-and-forget. A failure is logged by the activation - there is no one to throw to.</summary>
 sealed class TellItem<TActor>(Func<TActor, CancellationToken, ValueTask> call) : MailboxItem where TActor : class
 {
+    public override bool IsOneWay => true;
+
     public override async ValueTask ExecuteAsync(ActorActivation activation, CancellationToken shutdownToken)
     {
         try
@@ -212,6 +230,8 @@ sealed class TellItem<TActor>(Func<TActor, CancellationToken, ValueTask> call) :
 sealed class DelegateItem(Func<CancellationToken, ValueTask> call, string label = "stream") : MailboxItem
 {
     public override string Label => label;
+    public override bool IsOneWay => true;
+    public override bool BelongsToInstance => true; // the handler closes over the instance that subscribed
 
     public override async ValueTask ExecuteAsync(ActorActivation activation, CancellationToken shutdownToken)
     {
@@ -233,6 +253,7 @@ sealed class TimerItem(ActorTimer timer) : MailboxItem
 {
     public override bool IsActivity => false;
     public override string Label => "timer";
+    public override bool BelongsToInstance => true;
 
     public override async ValueTask ExecuteAsync(ActorActivation activation, CancellationToken shutdownToken)
     {

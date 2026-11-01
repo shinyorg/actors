@@ -7,11 +7,13 @@ namespace Shiny.Actors;
 
 /// <summary>
 /// The default provider. State survives deactivation but not the process. Values are stored serialized, so an
-/// actor never shares an instance with what was stored. ETags are a per-key version counter.
+/// actor never shares an instance with what was stored. ETags come from one counter that never goes back, so a
+/// cleared and rewritten state never hands out an ETag a stale writer still holds.
 /// </summary>
 public sealed class InMemoryActorStateProvider : IActorStateProvider
 {
     readonly Dictionary<ActorStateKey, (byte[] Json, long Version)> store = [];
+    long lastVersion; // guarded by store
 
 
     public ValueTask<StoredState<TState>> ReadAsync<TState>(ActorStateKey key, JsonTypeInfo<TState> typeInfo, CancellationToken cancellationToken) where TState : class
@@ -30,7 +32,8 @@ public sealed class InMemoryActorStateProvider : IActorStateProvider
         var json = JsonSerializer.SerializeToUtf8Bytes(state, typeInfo);
         lock (this.store)
         {
-            var version = this.Check(key, etag) + 1;
+            this.Check(key, etag);
+            var version = ++this.lastVersion;
             this.store[key] = (json, version);
             return new(ETag(version));
         }
@@ -48,13 +51,11 @@ public sealed class InMemoryActorStateProvider : IActorStateProvider
     }
 
 
-    long Check(ActorStateKey key, string? etag)
+    void Check(ActorStateKey key, string? etag)
     {
         var current = this.store.TryGetValue(key, out var entry) ? ETag(entry.Version) : null;
         if (current != etag)
             throw new ActorStateConflictException(key, etag, current);
-
-        return current is null ? 0 : entry.Version;
     }
 
 

@@ -72,4 +72,30 @@ static class Diagnostics
         "Actors '{0}' and '{1}' are both named '{2}'; names key persisted state and must be unique",
         Category, DiagnosticSeverity.Error, true
     );
+
+
+    public static readonly DiagnosticDescriptor DuplicateWireKey = new(
+        "SACT012", "Actor methods share a wire key",
+        "'{0}' and another method of '{1}' are both called '{2}' over the wire; rename one, or give them different parameter types (a CancellationToken does not count)",
+        Category, DiagnosticSeverity.Error, true
+    );
+
+    public static readonly DiagnosticDescriptor DuplicateWireName = new(
+        "SACT013", "Actor interfaces share a wire name",
+        "Actor interfaces '{0}' and '{1}' are both named '{2}' on the wire; give one a different [ActorName]",
+        Category, DiagnosticSeverity.Error, true
+    );
+
+    public static readonly DiagnosticDescriptor OneWayCancellationToken = new(
+        "SACT014", "[OneWay] methods ignore their CancellationToken",
+        "'{0}' is [OneWay] - it returns once the call is queued, so its CancellationToken is never observed; remove the parameter",
+        Category, DiagnosticSeverity.Warning, true
+    );
+
+    // Info, not a warning: an actor only called in-process needs no JSON at all. Raise it in .editorconfig for a project that serves actors remotely.
+    public static readonly DiagnosticDescriptor MissingWireMetadata = new(
+        "SACT015", "Actor method type has no JSON metadata",
+        "'{0}' (used by '{1}') is not declared on any JsonSerializerContext in this project, so remote calls to it will fail; add [JsonSerializable(typeof({0}))]",
+        Category, DiagnosticSeverity.Info, true
+    );
 }

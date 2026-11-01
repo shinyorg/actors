@@ -8,14 +8,14 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.10.0" />
-    <PackageReference Include="xunit.v3" Version="3.2.2" />
-    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.12" />
-    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.10.0" />
-    <PackageReference Include="Shiny.DocumentDb.Sqlite" Version="14.0.0" />
-    <!-- GHSA-2m69-gcr7-jv3q: Shiny.DocumentDb.Sqlite 14.0.0 pulls in 2.1.11; 2.1.12+ is patched -->
-    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.13" />
+    <PackageReference Include="xunit.v3" Version="4.0.2" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.14" />
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.11.0" />
+    <PackageReference Include="Shiny.DocumentDb.Sqlite" Version="14.1.0" />
+    <!-- GHSA-2m69-gcr7-jv3q: Shiny.DocumentDb.Sqlite 14.1.0 still pulls in 2.1.11; 2.1.12+ is patched -->
+    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.14" />
+    <!-- GeneratorTests drive the generator directly to check its diagnostics -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" />
   </ItemGroup>
 
   <ItemGroup>
@@ -27,7 +27,7 @@
     <ProjectReference Include="..\..\src\Shiny.Actors.Discovery\Shiny.Actors.Discovery.csproj" />
     <ProjectReference Include="..\..\src\Shiny.Actors.Notifications\Shiny.Actors.Notifications.csproj" />
     <!-- what the NuGet package does for consumers through analyzers/dotnet/cs -->
-    <ProjectReference Include="..\..\src\Shiny.Actors.SourceGenerators\Shiny.Actors.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\src\Shiny.Actors.SourceGenerators\Shiny.Actors.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="true" />
   </ItemGroup>
 
   <ItemGroup>

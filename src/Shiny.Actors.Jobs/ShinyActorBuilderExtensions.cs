@@ -14,12 +14,27 @@ public static class JobsShinyActorBuilderExtensions
     /// next wake-up, not on the dot. Pair with <c>UseReminderNotifications()</c> for on-time alerts.
     /// </summary>
     /// <remarks>
-    /// Use persistent storage - an in-memory reminder store is empty after the OS restarts the process to run the job.
-    /// Follow the Shiny.Jobs platform setup (iOS Info.plist identifiers).
+    /// <para>Use persistent storage - an in-memory reminder store is empty after the OS restarts the process to run the job.
+    /// Follow the Shiny.Jobs platform setup (iOS Info.plist identifiers).</para>
+    /// <para>Calling it again registers nothing twice; a <paramref name="configure"/> passed then replaces the job's settings.</para>
     /// </remarks>
     public static ShinyActorBuilder UseBackgroundReminders(this ShinyActorBuilder builder, Func<JobRegistration, JobRegistration>? configure = null)
     {
-        builder.Services.AddJob<ActorReminderJob>(configure ?? (static r => r));
+        var registrar = builder.Services.FirstOrDefault(x => x.ImplementationInstance is JobRegistrar)?.ImplementationInstance as JobRegistrar;
+        if (registrar?.Jobs.ContainsKey(typeof(ActorReminderJob)) != true)
+        {
+            builder.Services.AddJob<ActorReminderJob>(configure ?? (static r => r));
+            return builder;
+        }
+
+        if (configure is not null)
+        {
+            // the registrar keeps the newest settings, but also adds the job's container entries again - drop those
+            var count = builder.Services.Count;
+            registrar.Register<ActorReminderJob>(configure);
+            while (builder.Services.Count > count)
+                builder.Services.RemoveAt(builder.Services.Count - 1);
+        }
         return builder;
     }
 }

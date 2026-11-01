@@ -33,8 +33,8 @@ public static class ActorEndpointExtensions
         if (options.Contracts.Count == 0 && options.Streams.Count == 0)
             throw new InvalidOperationException("MapActors exposes nothing - call Expose<TActor>(), ExposeStream<T>() or ExposeAll().");
 
-        var missing = options.Contracts.Values.SelectMany(x => x.GetTypesMissingJsonMetadata())
-            .Concat(options.Streams.Values.Select(x => x.EventType).Where(t => !ActorJson.CanSerialize(t)))
+        var missing = options.Contracts.Values.SelectMany(x => x.Contract.GetTypesMissingJsonMetadata())
+            .Concat(options.Streams.Values.Select(x => x.Endpoint.EventType).Where(t => !ActorJson.CanSerialize(t)))
             .Distinct()
             .Select(t => t.FullName)
             .ToList();
@@ -45,7 +45,8 @@ public static class ActorEndpointExtensions
                 "Add [JsonSerializable(typeof(...))] for each to a JsonSerializerContext in the project that declares them."
             );
 
-        var prefix = "/" + options.Prefix.Trim('/');
+        // "/actors", "actors/", "/" and "" all work: no route may start with "//"
+        var prefix = options.Prefix.Trim('/') is { Length: > 0 } trimmed ? "/" + trimmed : "";
         ActorDispatcher? dispatcher = null;
         ActorDispatcher Dispatcher() => dispatcher ??= new ActorDispatcher(
             actors
@@ -61,20 +62,29 @@ public static class ActorEndpointExtensions
                 if (!TryGetSegments(ctx, out var segments, "actor", "id", "method"))
                     return;
 
-                if (!options.Contracts.TryGetValue(segments[0], out var contract))
+                if (!options.Contracts.TryGetValue(segments[0], out var exposed))
                 {
                     await WriteAsync(ctx, ActorInvocationResult.Failure(404, "ActorNotFound", $"No actor '{segments[0]}' is exposed here."));
                     return;
                 }
 
-                var body = await ReadBodyAsync(ctx);
-                var requestContext = ActorWire.DecodeRequestContext(Header(ctx, ActorWire.RequestContextHeader));
+                var contract = exposed.Contract;
+                contract.Methods.TryGetValue(segments[2], out var method);
 
-                // continue the caller's trace: a server span parented to its traceparent
+                // continue the caller's trace: a server span parented to its traceparent. Named from the contract, never from the
+                // raw segment, so a caller can't mint span names.
                 ActivityContext.TryParse(Header(ctx, "traceparent"), Header(ctx, "tracestate"), out var parent);
-                using var activity = ActorTelemetry.ActivitySource.StartActivity($"{contract.Name}/{segments[2]}", ActivityKind.Server, parent);
+                using var activity = ActorTelemetry.ActivitySource.StartActivity($"{contract.Name}/{method?.Name ?? "(unknown)"}", ActivityKind.Server, parent);
 
-                var result = await Dispatcher().InvokeAsync(contract, segments[1], segments[2], body, ctx.RequestAborted, requestContext);
+                if (method is not null && exposed.Authorize is { } authorize && !authorize(new ActorCallAuthorization(ctx, contract, segments[1], method)))
+                {
+                    await WriteAsync(ctx, Refused(ctx, $"Calling '{contract.Name}/{method.Key}' is not allowed."));
+                    return;
+                }
+
+                var body = await ReadBodyAsync(ctx);
+                var requestContext = BuildRequestContext(ctx, options);
+                var result = await Dispatcher().InvokeAsync(contract, segments[1], segments[2], body, ctx.RequestAborted, requestContext, Header(ctx, ActorWire.CallChainHeader));
                 if (result.StatusCode >= 500)
                     activity?.SetStatus(ActivityStatusCode.Error);
 
@@ -86,7 +96,7 @@ public static class ActorEndpointExtensions
         {
             routes.Add(Route(server, "POST", $"{prefix}/streams/{{stream}}/{{key}}", async ctx =>
             {
-                if (await FindStreamAsync(ctx, options) is not var (stream, key))
+                if (await FindStreamAsync(ctx, options, ActorStreamAccess.Publish) is not var (stream, key))
                     return;
 
                 try
@@ -98,11 +108,21 @@ public static class ActorEndpointExtensions
                 {
                     await WriteAsync(ctx, ActorInvocationResult.Failure(ex.StatusCode, ex.Error, ex.Message));
                 }
+                catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+                {
+                    ctx.Response.StatusCode = 499; // nobody is listening - but say so for the logs
+                }
+                catch (Exception ex)
+                {
+                    await WriteAsync(ctx, options.IncludeExceptionDetails
+                        ? ActorInvocationResult.Failure(500, ex.GetType().FullName ?? ex.GetType().Name, ex.Message)
+                        : ActorInvocationResult.Failure(500, "PublishFailed", "The event could not be published."));
+                }
             }));
 
             routes.Add(Route(server, "GET", $"{prefix}/streams/{{stream}}/{{key}}", async ctx =>
             {
-                if (await FindStreamAsync(ctx, options) is not var (stream, key))
+                if (await FindStreamAsync(ctx, options, ActorStreamAccess.Subscribe) is not var (stream, key))
                     return;
 
                 var system = Dispatcher().System;
@@ -116,6 +136,13 @@ public static class ActorEndpointExtensions
                 long? after = long.TryParse(Header(ctx, "Last-Event-ID"), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var id) ? id : null;
                 await ctx.SendEventsAsync(async events =>
                 {
+                    // events and heartbeats share one response - never write both at once
+                    using var gate = new SemaphoreSlim(1, 1);
+                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(events.Aborted);
+                    var heartbeat = options.StreamHeartbeat is { } interval && interval > TimeSpan.Zero
+                        ? HeartbeatAsync(events, gate, interval, stop.Token)
+                        : Task.CompletedTask;
+
                     try
                     {
                         await foreach (var e in stream.SubscribeAsync(system, key, after, events.Aborted))
@@ -125,16 +152,76 @@ public static class ActorEndpointExtensions
                                 Data = Encoding.UTF8.GetString(e.Json),
                                 Id = e.Sequence > 0 ? e.Sequence.ToString(System.Globalization.CultureInfo.InvariantCulture) : null
                             };
-                            await events.SendAsync(message, events.Aborted);
+                            await gate.WaitAsync(events.Aborted);
+                            try
+                            {
+                                await events.SendAsync(message, events.Aborted);
+                            }
+                            finally
+                            {
+                                gate.Release();
+                            }
                         }
                     }
                     catch (OperationCanceledException) when (events.Aborted.IsCancellationRequested) { }
+                    finally
+                    {
+                        stop.Cancel();
+                        await heartbeat;
+                    }
                 });
             }));
         }
 
         return new ActorEndpoints(routes);
     }
+
+
+    // comment lines on an interval: the client skips them, and proxies see traffic on an otherwise idle connection
+    static async Task HeartbeatAsync(ServerSentEventStream events, SemaphoreSlim gate, TimeSpan interval, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timer = new PeriodicTimer(interval);
+            while (await timer.WaitForNextTickAsync(cancellationToken))
+            {
+                await gate.WaitAsync(cancellationToken);
+                try
+                {
+                    await events.SendHeartbeatAsync(cancellationToken);
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException) { } // the client went away mid-write
+    }
+
+
+    // the caller's context, minus the keys the server owns, then the server's own mappings - which win
+    static Dictionary<string, string>? BuildRequestContext(HttpContext ctx, ActorEndpointOptions options)
+    {
+        var incoming = ActorWire.DecodeRequestContext(Header(ctx, ActorWire.RequestContextHeader));
+        if (options.RequestContextMaps.Count == 0)
+            return incoming is null ? null : new(incoming, StringComparer.Ordinal);
+
+        var context = incoming is null ? new Dictionary<string, string>(StringComparer.Ordinal) : new(incoming, StringComparer.Ordinal);
+        foreach (var key in options.ServerOwnedKeys)
+            context.Remove(key);
+        foreach (var map in options.RequestContextMaps)
+            map(ctx, context);
+        return context;
+    }
+
+
+    // anonymous: authenticate and try again (401). Authenticated: who you are is the problem (403).
+    static ActorInvocationResult Refused(HttpContext ctx, string message)
+        => ctx.User.Identity?.IsAuthenticated == true
+            ? ActorInvocationResult.Failure(403, "Forbidden", message)
+            : ActorInvocationResult.Failure(401, "Unauthorized", message);
 
 
     static string? Header(HttpContext ctx, string name)
@@ -145,16 +232,25 @@ public static class ActorEndpointExtensions
         => new RouteEndpointBuilder(server.MapRoute(method, pattern, handler)).ExcludeFromDescription();
 
 
-    static async ValueTask<(ActorStreamEndpoint Stream, string Key)?> FindStreamAsync(HttpContext ctx, ActorEndpointOptions options)
+    static async ValueTask<(ActorStreamEndpoint Stream, string Key)?> FindStreamAsync(HttpContext ctx, ActorEndpointOptions options, ActorStreamAccess access)
     {
         if (!TryGetSegments(ctx, out var segments, "stream", "key"))
             return null;
 
-        if (options.Streams.TryGetValue(segments[0], out var stream))
-            return (stream, segments[1]);
+        if (!options.Streams.TryGetValue(segments[0], out var exposed))
+        {
+            await WriteAsync(ctx, ActorInvocationResult.Failure(404, "StreamNotFound", $"No stream of '{segments[0]}' is exposed here."));
+            return null;
+        }
 
-        await WriteAsync(ctx, ActorInvocationResult.Failure(404, "StreamNotFound", $"No stream of '{segments[0]}' is exposed here."));
-        return null;
+        var stream = exposed.Endpoint;
+        if (exposed.Authorize is { } authorize && !authorize(new ActorStreamAuthorization(ctx, stream.EventType, segments[1], access)))
+        {
+            var verb = access == ActorStreamAccess.Publish ? "Publishing to" : "Subscribing to";
+            await WriteAsync(ctx, Refused(ctx, $"{verb} '{stream.Name}/{segments[1]}' is not allowed."));
+            return null;
+        }
+        return (stream, segments[1]);
     }
 
 
