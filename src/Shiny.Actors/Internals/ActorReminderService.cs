@@ -21,6 +21,7 @@ sealed class ActorReminderService : IAsyncDisposable
     readonly ITimer timer;
     readonly Lock arming = new();
     ConcurrentDictionary<(string, string, string), ActorReminder>? reminders;
+    HashSet<(string, string, string)>? catchUp; // loaded from the store, observers not told about them yet this run
     volatile bool disposed;
     int inFlight; // timer fired, run not finished - quiet detection must not slip through the gap
     readonly ConcurrentDictionary<(string, string, string), Task> notified = new(); // each reminder's last queued notification
@@ -55,8 +56,18 @@ sealed class ActorReminderService : IAsyncDisposable
 
                     // the OS schedule may be gone (reinstall, cleared notifications) - bring it back in line. What is
                     // there now, queued under the gate: a snapshot from before would re-schedule what was since removed.
+                    // Only what came from the store and was not touched since: a reminder registered, removed or fired
+                    // in the meantime has already been told to the observers, and a second schedule would duplicate it.
                     var caughtUp = await this.LockedAsync(
-                        all => Task.FromResult(all.Values.Select(x => this.QueueNotify(x, removed: false)).ToList()),
+                        all =>
+                        {
+                            var pending = this.catchUp;
+                            this.catchUp = null;
+                            var queued = pending is null
+                                ? []
+                                : all.Values.Where(x => pending.Contains(x.Key)).Select(x => this.QueueNotify(x, removed: false)).ToList();
+                            return Task.FromResult(queued);
+                        },
                         CancellationToken.None
                     ).ConfigureAwait(false);
                     await Task.WhenAll(caughtUp).ConfigureAwait(false);
@@ -114,6 +125,8 @@ sealed class ActorReminderService : IAsyncDisposable
     /// </summary>
     Task QueueNotify(ActorReminder reminder, bool removed)
     {
+        this.catchUp?.Remove(reminder.Key); // told now - startup's catch-up must not tell it again
+
         if (this.observers.Length == 0)
             return Task.CompletedTask;
 
@@ -377,6 +390,7 @@ sealed class ActorReminderService : IAsyncDisposable
             {
                 var stored = await this.store.GetAllAsync(cancellationToken).ConfigureAwait(false);
                 this.reminders = new(stored.Select(x => KeyValuePair.Create(x.Key, x)));
+                this.catchUp = [.. stored.Select(x => x.Key)];
             }
             return await work(this.reminders).ConfigureAwait(false);
         }

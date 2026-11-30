@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
+using Shiny.Actors.Testing;
 using static Shiny.Actors.Tests.TestHelpers;
 
 namespace Shiny.Actors.Tests;
@@ -300,6 +302,34 @@ public class RuntimeHardeningTests
 
 
     [Fact]
+    public async Task Startup_Catch_Up_Does_Not_Reschedule_A_Reminder_Registered_Meanwhile()
+    {
+        var store = new GatedReminderStore(new ActorReminder("Elsewhere", "stored", "old", new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero), null));
+        var observer = new CountingObserver();
+        await using var host = new ActorTestHost(
+            services => services.AddSingleton(new Probe()),
+            actors => actors.Configure(o =>
+            {
+                o.ReminderStore = store;
+                o.AddReminderObserver(observer);
+            })
+        );
+
+        // the table load holds the reminder gate - the registration queues behind it, ahead of startup's catch-up
+        var remind = host.Get<IBackPressure>("new").Remind();
+        await store.Loading.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        await Task.Delay(100, Ct);
+        store.Release.SetResult();
+
+        await remind.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        await host.WaitForQuietAsync();
+
+        Assert.Equal(1, observer.ScheduledFor("stored")); // caught up: it came from the store
+        Assert.Equal(1, observer.ScheduledFor("new"));    // already told when it was registered
+    }
+
+
+    [Fact]
     public async Task A_Durable_Stream_Delivers_Even_When_Trimming_Fails()
     {
         var (actors, _, _) = Create(o =>
@@ -351,16 +381,46 @@ public class RuntimeHardeningTests
 
     sealed class CountingObserver : IActorReminderObserver
     {
+        readonly ConcurrentDictionary<string, int> byActor = new();
         int scheduled;
         public int Scheduled => Volatile.Read(ref this.scheduled);
+        public int ScheduledFor(string actorId) => this.byActor.GetValueOrDefault(actorId);
 
         public ValueTask OnScheduledAsync(ActorReminder reminder, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref this.scheduled);
+            this.byActor.AddOrUpdate(reminder.ActorId, 1, (_, c) => c + 1);
             return default;
         }
 
         public ValueTask OnRemovedAsync(ActorReminder reminder, CancellationToken cancellationToken) => default;
+    }
+
+
+    /// <summary>In-memory, seeded - and the first load waits for <see cref="Release"/>.</summary>
+    sealed class GatedReminderStore(params ActorReminder[] seed) : IActorReminderStore
+    {
+        readonly InMemoryActorReminderStore inner = new();
+        int loads;
+
+        public TaskCompletionSource Loading { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask<IReadOnlyList<ActorReminder>> GetAllAsync(CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref this.loads) == 1)
+            {
+                foreach (var reminder in seed)
+                    await this.inner.SaveAsync(reminder, cancellationToken);
+
+                this.Loading.SetResult();
+                await this.Release.Task.WaitAsync(cancellationToken);
+            }
+            return await this.inner.GetAllAsync(cancellationToken);
+        }
+
+        public ValueTask SaveAsync(ActorReminder reminder, CancellationToken cancellationToken) => this.inner.SaveAsync(reminder, cancellationToken);
+        public ValueTask RemoveAsync(ActorReminder reminder, CancellationToken cancellationToken) => this.inner.RemoveAsync(reminder, cancellationToken);
     }
 
 
