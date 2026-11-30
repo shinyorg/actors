@@ -87,11 +87,11 @@ public sealed class ActorReference
     CallTimeout? StartTimeout(ref CancellationToken cancellationToken)
     {
         var after = this.system.Options.CallTimeout;
-        if (after == Timeout.InfiniteTimeSpan || after <= TimeSpan.Zero)
+        if (after == Timeout.InfiniteTimeSpan || after <= TimeSpan.Zero || after.TotalMilliseconds >= uint.MaxValue - 1d)
             return null;
 
         // wall-clock on purpose: a test advancing a fake clock by an hour must not time out the call in flight
-        var timeout = new CallTimeout(after, TimeProvider.System, cancellationToken);
+        var timeout = new CallTimeout(after, cancellationToken);
         cancellationToken = timeout.Token;
         return timeout;
     }
@@ -101,25 +101,23 @@ public sealed class ActorReference
         => new($"'{this}' did not finish {method.Name} within {this.system.Options.CallTimeout} (ActorSystemOptions.CallTimeout).");
 
 
+    // one source per call: linked to the caller only when the caller can cancel, timed with CancelAfter
     sealed class CallTimeout : IDisposable
     {
-        readonly CancellationTokenSource timer;
-        readonly CancellationTokenSource linked;
+        readonly CancellationTokenSource source;
+        readonly CancellationToken caller;
 
-        public CallTimeout(TimeSpan after, TimeProvider time, CancellationToken caller)
+        public CallTimeout(TimeSpan after, CancellationToken caller)
         {
-            this.timer = new CancellationTokenSource(after, time);
-            this.linked = CancellationTokenSource.CreateLinkedTokenSource(caller, this.timer.Token);
+            this.caller = caller;
+            this.source = caller.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(caller) : new CancellationTokenSource();
+            this.source.CancelAfter(after);
         }
 
-        public CancellationToken Token => this.linked.Token;
-        public bool TimedOut => this.timer.IsCancellationRequested;
+        public CancellationToken Token => this.source.Token;
+        public bool TimedOut => this.source.IsCancellationRequested && !this.caller.IsCancellationRequested;
 
-        public void Dispose()
-        {
-            this.linked.Dispose();
-            this.timer.Dispose();
-        }
+        public void Dispose() => this.source.Dispose();
     }
 }
 

@@ -1,9 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
-		<TargetFrameworks>net10.0-android</TargetFrameworks>
-		<TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('linux'))">$(TargetFrameworks);net10.0-ios;net10.0-maccatalyst</TargetFrameworks>
-		<TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">$(TargetFrameworks);net10.0-windows10.0.19041.0</TargetFrameworks>
+		<TargetFrameworks>net11.0-android</TargetFrameworks>
+		<TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('linux'))">$(TargetFrameworks);net11.0-ios;net11.0-maccatalyst</TargetFrameworks>
+		<TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">$(TargetFrameworks);net11.0-windows10.0.19041.0</TargetFrameworks>
 
 		<!-- Note for MacCatalyst:
 		The default runtime is maccatalyst-x64, except in Release config, in which case the default is maccatalyst-x64;maccatalyst-arm64.
@@ -66,23 +66,18 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiVersion)" />
-		<PackageReference Include="Microsoft.Extensions.Logging.Debug" Version="10.0.14" />
-		<PackageReference Include="Shiny.Hosting.Maui" Version="6.5.2" />
-		<PackageReference Include="Shiny.Notifications" Version="6.5.2" />
-		<PackageReference Include="Shiny.Net.Discovery" Version="6.5.2" />
-		<PackageReference Include="Shiny.Net.HttpServer" Version="2.2.1" />
-		<PackageReference Include="Shiny.DocumentDb.Sqlite" Version="14.1.0" />
-		<!-- GHSA-2m69-gcr7-jv3q: Shiny.DocumentDb.Sqlite 14.1.0 still pulls in 2.1.11; 2.1.12+ is patched -->
-		<!-- pin each platform's own native package: the generic one carries Linux .so files that would shadow Android's -->
-		<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.14" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) != 'android' and $([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) != 'ios'" />
-		<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.ios" Version="2.1.14" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'" />
-		<PackageReference Include="SQLitePCLRaw.lib.e_sqlite3.android" Version="2.1.14" Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'" />
+		<PackageReference Include="Microsoft.Maui.Controls" />
+		<PackageReference Include="Microsoft.Extensions.Logging.Debug" />
+		<PackageReference Include="Shiny.Hosting.Maui" />
+		<PackageReference Include="Shiny.Notifications" />
+		<PackageReference Include="Shiny.Net.Discovery" />
+		<PackageReference Include="Shiny.Net.HttpServer" />
+		<PackageReference Include="Shiny.DocumentDb.Sqlite" />
 	</ItemGroup>
 
 	<!-- UI automation agent for `maui devflow` - debug builds only -->
 	<ItemGroup Condition="'$(Configuration)' == 'Debug'">
-		<PackageReference Include="Microsoft.Maui.DevFlow.Agent" Version="0.1.0-preview.12.26479.1" />
+		<PackageReference Include="Microsoft.Maui.DevFlow.Agent" />
 	</ItemGroup>
 
 	<ItemGroup>

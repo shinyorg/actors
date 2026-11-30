@@ -156,21 +156,20 @@ public sealed class HttpActorTransport(HttpClient httpClient, Uri? baseAddress =
                 while (this.position < this.length)
                 {
                     var c = this.buffer[this.position++];
-                    if (this.skipLineFeed)
-                    {
-                        this.skipLineFeed = false;
-                        if (c == '\n')
-                            continue;
-                    }
-                    if (c is '\n' or '\r')
+                    var crlf = this.skipLineFeed && c == '\n'; // the \n of a \r\n - the line already ended at the \r
+                    this.skipLineFeed = false;
+                    if (c is '\n' or '\r' && !crlf)
                     {
                         this.skipLineFeed = c == '\r';
                         return this.line.ToString();
                     }
 
-                    this.line.Append(c);
-                    if (this.line.Length > maxLength)
-                        throw new InvalidDataException($"A server-sent event line is longer than {maxLength} characters.");
+                    if (!crlf)
+                    {
+                        this.line.Append(c);
+                        if (this.line.Length > maxLength)
+                            throw new InvalidDataException($"A server-sent event line is longer than {maxLength} characters.");
+                    }
                 }
             }
         }

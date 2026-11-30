@@ -23,6 +23,8 @@ sealed class ActorReminderService : IAsyncDisposable
     ConcurrentDictionary<(string, string, string), ActorReminder>? reminders;
     volatile bool disposed;
     int inFlight; // timer fired, run not finished - quiet detection must not slip through the gap
+    readonly ConcurrentDictionary<(string, string, string), Task> notified = new(); // each reminder's last queued notification
+    static readonly AsyncLocal<bool> notifying = new();
 
 
     readonly IActorReminderObserver[] observers;
@@ -52,13 +54,12 @@ sealed class ActorReminderService : IAsyncDisposable
                     this.Arm();
 
                     // the OS schedule may be gone (reinstall, cleared notifications) - bring it back in line. What is
-                    // there now, under the gate: a snapshot from before would re-schedule what was since removed.
-                    await this.LockedAsync(async all =>
-                    {
-                        foreach (var reminder in all.Values.ToList())
-                            await this.NotifyAsync(reminder, removed: false).ConfigureAwait(false);
-                        return true;
-                    }, CancellationToken.None).ConfigureAwait(false);
+                    // there now, queued under the gate: a snapshot from before would re-schedule what was since removed.
+                    var caughtUp = await this.LockedAsync(
+                        all => Task.FromResult(all.Values.Select(x => this.QueueNotify(x, removed: false)).ToList()),
+                        CancellationToken.None
+                    ).ConfigureAwait(false);
+                    await Task.WhenAll(caughtUp).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
@@ -75,37 +76,79 @@ sealed class ActorReminderService : IAsyncDisposable
 
     public async ValueTask RegisterAsync(ActorReminder reminder, CancellationToken cancellationToken)
     {
-        await this.LockedAsync(async all =>
+        var notification = await this.LockedAsync(async all =>
         {
             await this.store.SaveAsync(reminder, cancellationToken).ConfigureAwait(false);
             all[reminder.Key] = reminder;
             this.Arm();
-
-            // observers hear about changes in the order they happened - a slower notification can't overtake a newer one
-            await this.NotifyAsync(reminder, removed: false).ConfigureAwait(false);
-            return true;
+            return this.QueueNotify(reminder, removed: false);
         }, cancellationToken).ConfigureAwait(false);
+
+        await this.WaitForNotificationAsync(notification).ConfigureAwait(false);
     }
 
 
     public async ValueTask<bool> UnregisterAsync(string actorName, string actorId, string name, CancellationToken cancellationToken)
     {
-        var removed = await this.LockedAsync<ActorReminder?>(async all =>
+        var notification = await this.LockedAsync<Task?>(async all =>
         {
             if (!all.TryRemove((actorName, actorId, name), out var existing))
                 return null;
 
             await this.store.RemoveAsync(existing, cancellationToken).ConfigureAwait(false);
-            await this.NotifyAsync(existing, removed: true).ConfigureAwait(false);
-            return existing;
+            return this.QueueNotify(existing, removed: true);
         }, cancellationToken).ConfigureAwait(false);
 
-        return removed is not null;
+        if (notification is null)
+            return false;
+
+        await this.WaitForNotificationAsync(notification).ConfigureAwait(false);
+        return true;
     }
+
+
+    /// <summary>
+    /// Under the gate: queues the observers' call behind the ones queued before it for the same reminder, so they hear
+    /// about its changes in the order those happened. They run outside the gate - a slow OS call holds up no other
+    /// reminder work - and per reminder, so an observer that changes another reminder never waits on itself.
+    /// </summary>
+    Task QueueNotify(ActorReminder reminder, bool removed)
+    {
+        if (this.observers.Length == 0)
+            return Task.CompletedTask;
+
+        var key = reminder.Key;
+        var previous = this.notified.TryGetValue(key, out var tail) ? tail : Task.CompletedTask;
+
+        // never inline: the caller is holding the gate
+        var next = previous
+            .ContinueWith(_ => this.NotifyAsync(reminder, removed).AsTask(), CancellationToken.None, TaskContinuationOptions.DenyChildAttach, TaskScheduler.Default)
+            .Unwrap();
+        this.notified[key] = next;
+
+        // forget it once done, unless a newer one has queued behind it since
+        next.ContinueWith(
+            static (t, s) =>
+            {
+                var (map, k) = ((ConcurrentDictionary<(string, string, string), Task>, (string, string, string)))s!;
+                map.TryRemove(KeyValuePair.Create(k, t));
+            },
+            (this.notified, key),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        );
+        return next;
+    }
+
+
+    // a change an observer makes to the reminder it is being told about would wait behind its own notification
+    Task WaitForNotificationAsync(Task notification) => notifying.Value ? Task.CompletedTask : notification;
 
 
     async ValueTask NotifyAsync(ActorReminder reminder, bool removed)
     {
+        notifying.Value = true; // this flow only - it reverts when the notification ends
         foreach (var observer in this.observers)
         {
             try
@@ -208,11 +251,11 @@ sealed class ActorReminderService : IAsyncDisposable
             }
         }
 
-        await this.LockedAsync(async all =>
+        var notification = await this.LockedAsync(async all =>
         {
             // unregistered or re-registered while it was firing - the newer intent wins
             if (!all.TryGetValue(reminder.Key, out var current) || current != reminder)
-                return false;
+                return Task.CompletedTask;
 
             ActorReminder? next = (delivered, reminder.Period) switch
             {
@@ -225,18 +268,16 @@ sealed class ActorReminderService : IAsyncDisposable
             {
                 all.TryRemove(reminder.Key, out _);
                 await this.store.RemoveAsync(reminder, CancellationToken.None).ConfigureAwait(false);
-                await this.NotifyAsync(reminder, removed: true).ConfigureAwait(false);
-                return true;
+                return this.QueueNotify(reminder, removed: true);
             }
 
             all[reminder.Key] = next;
             await this.store.SaveAsync(next, CancellationToken.None).ConfigureAwait(false);
 
             // a retry a minute out is not a new schedule - an observer would post a notification for every attempt
-            if (delivered)
-                await this.NotifyAsync(next, removed: false).ConfigureAwait(false);
-            return true;
+            return delivered ? this.QueueNotify(next, removed: false) : Task.CompletedTask;
         }, CancellationToken.None).ConfigureAwait(false);
+        await this.WaitForNotificationAsync(notification).ConfigureAwait(false);
 
         if (delivered)
             ActorTelemetry.RemindersFired.Add(1, new KeyValuePair<string, object?>("actor", reminder.ActorName));

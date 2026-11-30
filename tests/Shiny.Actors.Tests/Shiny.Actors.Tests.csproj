@@ -1,21 +1,22 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <IsPackable>false</IsPackable>
     <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="xunit.v3" Version="4.0.2" />
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.14" />
-    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.11.0" />
-    <PackageReference Include="Shiny.DocumentDb.Sqlite" Version="14.1.0" />
-    <!-- GHSA-2m69-gcr7-jv3q: Shiny.DocumentDb.Sqlite 14.1.0 still pulls in 2.1.11; 2.1.12+ is patched -->
-    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.14" />
+    <PackageReference Include="xunit.v3" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
+    <PackageReference Include="Shiny.DocumentDb.Sqlite" />
     <!-- GeneratorTests drive the generator directly to check its diagnostics -->
-    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <!-- MeshTests: the real UniversalHubs host and client over an in-memory HTTP connection -->
+    <PackageReference Include="Shiny.UniversalHubs.Http" />
+    <PackageReference Include="Shiny.Net.HttpServer.Testing" />
   </ItemGroup>
 
   <ItemGroup>
@@ -26,6 +27,7 @@
     <ProjectReference Include="..\..\src\Shiny.Actors.Testing\Shiny.Actors.Testing.csproj" />
     <ProjectReference Include="..\..\src\Shiny.Actors.Discovery\Shiny.Actors.Discovery.csproj" />
     <ProjectReference Include="..\..\src\Shiny.Actors.Notifications\Shiny.Actors.Notifications.csproj" />
+    <ProjectReference Include="..\..\src\Shiny.Actors.Mesh\Shiny.Actors.Mesh.csproj" />
     <!-- what the NuGet package does for consumers through analyzers/dotnet/cs -->
     <ProjectReference Include="..\..\src\Shiny.Actors.SourceGenerators\Shiny.Actors.SourceGenerators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="true" />
   </ItemGroup>

@@ -7,7 +7,7 @@ including .NET MAUI, and is AOT, trim and single-file clean.
 - **Nothing discovered by reflection.** A source generator (shipped inside the package) writes the proxies and
   registrations; state goes through `JsonTypeInfo` from your own `JsonSerializerContext`.
 - **One process owns its actors.** There is no cluster, silo or placement, but other processes and devices can
-  call them over HTTP (see Remoting).
+  call them over HTTP, or device to device over Bluetooth, Wi-Fi, Multipeer and Nearby (see Remoting).
 
 ## The whole setup
 
@@ -26,6 +26,7 @@ builder.Services.AddShinyActors(actors => actors
     .UseReminderNotifications()                                         // Shiny.Actors.Notifications
     .UseDiscovery()                                                     // Shiny.Actors.Discovery
     .ServeOverHttp(expose => expose.Expose<IChatRoom>())                // Shiny.Actors.HttpServer
+    .UseMesh(mesh => mesh.Expose<IChatRoom>().RequireSharedKey(meshKey)) // Shiny.Actors.Mesh
     .Configure(o => o.IdleTimeout = TimeSpan.FromMinutes(2)));
 ```
 
@@ -91,7 +92,8 @@ the same raw settings object the builder fills in.
 | **Telemetry** | OpenTelemetry-ready traces and metrics from `ActivitySource`/`Meter` named `Shiny.Actors`. |
 | **Testing** | `Shiny.Actors.Testing`: fake time, in-memory storage, recorded calls, and state you can seed and inspect. |
 | **Cancellation** | A `CancellationToken` parameter flows to the actor, and a caller that cancels stops waiting even while queued. |
-| **Back pressure** | `MailboxCapacity` bounds each mailbox; callers wait for room. |
+| **Mesh** | `Shiny.Actors.Mesh`: actors and streams between nearby devices over Shiny.UniversalHubs (Bluetooth LE, Wi-Fi, Multipeer, Nearby), every connection authenticated first. |
+| **Back pressure** | `MailboxCapacity` bounds the calls waiting on each actor; callers wait for room (calls back into a running turn never do). |
 
 ## State
 
@@ -125,19 +127,13 @@ public class WalletActor(
 | Provider | Set with | ETag | Notes |
 |---|---|---|---|
 | In-memory (default) | — | version counter | Lost when the process ends |
-| Files | `actors.UseFileStorage(dir)` | content hash | `{dir}/{actor}/{hash(id)}[.{state}].json`. Atomic replace, and a lock file makes it safe across processes. Reminders go in `reminders.json`. |
+| Files | `actors.UseFileStorage(dir)` | content hash | `{dir}/{actor}/{hash(id)}[.{state}].json`. Atomic replace, and a lock file (one of at most 256 per actor folder) makes it safe across processes. Reminders go in `reminders.json`. |
 | Shiny.DocumentDb | `actors.UseDocumentDb(new SqliteDatabaseProvider("Data Source=actors.db"))` | document version | `Shiny.Actors.DocumentDb`. Any DocumentDb backend, and state, reminders and event logs together. For a store you already have: `UseDocumentDb(store)` + `MapActorDocuments()` on its options. If the store only exists in the container (Blazor's IndexedDB): `UseDocumentDb()` with no arguments. |
 
 Several providers can be mixed: `actors.AddStateProvider("archive", ...)` or `actors.AddDocumentDbStateProvider("archive", store)`.
 Pick one per actor with `[StateProvider("name")]`, or per state with `[ActorState(..., Provider = "name")]`.
 Writing your own means implementing `IActorStateProvider`'s three methods, and the conformance tests in
 `StateProviderTests` show exactly what it must do.
-
-> **Shiny.DocumentDb.Sqlite 14.0.0** pulls in `SQLitePCLRaw` 2.1.11, which has a high-severity advisory
-> (GHSA-2m69-gcr7-jv3q). Pin 2.1.12 or later, per platform: `SQLitePCLRaw.lib.e_sqlite3.android` on Android,
-> `.ios` on iOS, and the plain `SQLitePCLRaw.lib.e_sqlite3` elsewhere. Don't add the plain one to an Android target:
-> its Linux `libe_sqlite3.so` shadows Android's and the app crashes at startup (`libc.so.6 not found`). See
-> `samples/Sample.Maui/Sample.Maui.csproj`.
 
 ## Streams
 
@@ -411,6 +407,42 @@ The server must listen on the LAN (`Address = IPAddress.Any`; Shiny.Net.HttpServ
 Anyone on the network can find it, so put authentication in front of `MapActors`.
 On Apple platforms, add `_shinyactors._tcp` to `NSBonjourServices`, plus an `NSLocalNetworkUsageDescription`.
 
+### Device to device: the mesh
+
+`Shiny.Actors.Mesh` serves actors as a [Shiny.UniversalHubs](https://shinylib.net/universalhubs/) hub, so phones reach
+each other over Bluetooth LE, Wi-Fi, Apple's MultipeerConnectivity or Google's Nearby Connections - whichever works,
+including on a plane or on guest Wi-Fi that blocks device-to-device traffic. Add the transport packages you want
+(`Shiny.UniversalHubs.BluetoothLE`, `.Http`, `.Multipeer`, `.Nearby`).
+
+```csharp
+// host: what it serves and who may call - then the hub and its transports
+builder.Services.AddShinyActors(x => x.UseMesh(mesh => mesh
+    .Expose<IChatRoom>()
+    .ExposeStream<ChatMessage>()
+    .RequireSharedKey(meshKey)                                    // every connection proves it holds the key
+    .MapRequestContext("device", user => user.Identity?.Name)));
+
+builder.Services.AddUniversalServer(server => server
+    .AddActorMesh(hub => hub.UseHttp("_chat._tcp").UseBluetoothLE("180D", ChatCharacteristic).UseNearby()));
+
+// client: connect the hub client, then call actors through it
+builder.Services.AddUniversalHubClient<IActorMeshHub>(ActorMesh.HubName, o => o
+    .UseHttp("_chat._tcp").UseBluetoothLE("180D", ChatCharacteristic).UseNearby("com.mycompany.chat"));
+
+await client.Connect(host, new HubConnectOptions("Allan's phone"));
+var actors = client.CreateActorSystem(new SharedKeyCredentials(meshKey, "allans-phone"));
+await actors.Get<IChatRoom>("lobby").Post("hi");
+await foreach (var e in actors.GetStream<ChatMessage>("lobby").ReadFromAsync(lastSeen, ct)) { ... }
+```
+
+| | |
+|---|---|
+| Authentication | Required - a host picks `RequireSharedKey(key)`, `Authenticate(IActorMeshAuthenticator)` or, knowingly, `AllowAnonymous()`. Each connection answers a single-use challenge before any call; the answer is bound to the host and the connection. With a shared key the host proves itself back, so a client never talks to a host without the key. Connections that don't authenticate within `AuthenticationTimeout` (15 s) are closed. |
+| Authorization | `Expose<T>(call => ...)` and `ExposeStream<T>(s => ...)` see the authenticated `User` and the hub connection (its transport, client name). |
+| Errors | The same `RemoteActorException` status codes as HTTP; a refused credential throws `ActorMeshAuthenticationException`. |
+| Streams | Durable streams resume from the last sequence across a dropped link - also on Multipeer and Nearby, which can't resume a connection themselves. |
+| Limits | Authentication covers the connection, not each message: on a link without its own encryption, traffic can be read. Hubs are foreground only. |
+
 ## MAUI
 
 ```csharp
@@ -452,13 +484,14 @@ class, a registration. All of it is wired up by one module initializer.
 ## Layout
 
 ```
-src/Shiny.Actors                    runtime + remote client (net10.0, IsAotCompatible)
+src/Shiny.Actors                    runtime + remote client (net11.0, IsAotCompatible)
 src/Shiny.Actors.SourceGenerators   proxies, contracts, registration (packed into analyzers/)
 src/Shiny.Actors.HttpServer         MapActors() on Shiny.Net.HttpServer
 src/Shiny.Actors.Jobs               ActorReminderJob on Shiny.Jobs
 src/Shiny.Actors.DocumentDb         state, reminders + event logs on Shiny.DocumentDb (SQLite, Postgres, IndexedDB, ...)
 src/Shiny.Actors.Notifications      reminders -> OS-scheduled local notifications (Shiny.Notifications)
 src/Shiny.Actors.Discovery          find actor servers on the LAN (mDNS, Shiny.Net.Discovery)
+src/Shiny.Actors.Mesh               actors between devices over Shiny.UniversalHubs (BLE, Wi-Fi, Multipeer, Nearby) + auth
 src/Shiny.Actors.Testing            ActorTestHost: fake time, in-memory storage, recorders
 tests/Shiny.Actors.Tests            xunit v3 (the mDNS test is Category=Network)
 samples/Sample.Console              NativeAOT: SQLite state, named state, auto-save, HTTP, streams, reminders

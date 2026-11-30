@@ -21,30 +21,35 @@ public sealed class FileActorEventStore(string rootDirectory) : IActorEventStore
 
     public async IAsyncEnumerable<StoredEvent> ReadAsync(ActorStateKey key, long afterVersion, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        foreach (var (first, last, path) in Batches(this.GetFolder(key)))
+        foreach (var (first, _, path) in Batches(this.GetFolder(key)).Where(x => x.Last > afterVersion))
         {
-            if (last <= afterVersion)
-                continue;
+            // null: trimmed while we read - skip it, later batches are still there
+            var bytes = await TryReadAsync(path, cancellationToken).ConfigureAwait(false);
+            if (bytes is not null)
+            {
+                using var document = JsonDocument.Parse(bytes);
+                var timestamp = document.RootElement.GetProperty("t").GetDateTimeOffset();
+                var version = first;
+                foreach (var e in document.RootElement.GetProperty("e").EnumerateArray())
+                {
+                    if (version > afterVersion)
+                        yield return new StoredEvent(version, timestamp, Encoding.UTF8.GetBytes(e.GetRawText()));
+                    version++;
+                }
+            }
+        }
+    }
 
-            byte[] bytes;
-            try
-            {
-                bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
-            }
-            catch (FileNotFoundException)
-            {
-                continue; // trimmed while we read
-            }
 
-            using var document = JsonDocument.Parse(bytes);
-            var timestamp = document.RootElement.GetProperty("t").GetDateTimeOffset();
-            var version = first;
-            foreach (var e in document.RootElement.GetProperty("e").EnumerateArray())
-            {
-                if (version > afterVersion)
-                    yield return new StoredEvent(version, timestamp, Encoding.UTF8.GetBytes(e.GetRawText()));
-                version++;
-            }
+    static async ValueTask<byte[]?> TryReadAsync(string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
         }
     }
 

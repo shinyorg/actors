@@ -136,13 +136,6 @@ public sealed class ActorCallAuthorization
 }
 
 
-public enum ActorStreamAccess
-{
-    Publish,
-    Subscribe
-}
-
-
 /// <summary>A remote publish or subscribe about to happen, for <see cref="ActorEndpointOptions.ExposeStream{T}"/>'s authorize callback.</summary>
 public sealed class ActorStreamAuthorization
 {

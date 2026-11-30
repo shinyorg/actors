@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFramework>net11.0</TargetFramework>
+        <IsAotCompatible>true</IsAotCompatible>
+        <GenerateDocumentationFile>true</GenerateDocumentationFile>
+        <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
+        <Description>Call Shiny.Actors between nearby devices over Shiny.UniversalHubs - Bluetooth LE, Wi-Fi, MultipeerConnectivity and Nearby Connections - with every connection authenticated before it reaches an actor.</Description>
+        <PackageTags>actors;mesh;universalhubs;bluetooth;nearby;multipeer;maui;aot;shiny</PackageTags>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Shiny.UniversalHubs" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\Shiny.Actors\Shiny.Actors.csproj" />
+    </ItemGroup>
+
+</Project>

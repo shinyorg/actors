@@ -38,6 +38,8 @@ public sealed class ActorSystem : IActorSystem, IAsyncDisposable
     readonly ITimer? idleTimer;
     int implicitVersion = -1;
     int disposed;
+    int nextFailurePrune = MinFailurePrune;
+    const int MinFailurePrune = 256;
 
 
     public ActorSystem(ActorSystemOptions? options = null, IServiceProvider? services = null)
@@ -263,6 +265,9 @@ public sealed class ActorSystem : IActorSystem, IAsyncDisposable
     internal bool IsQuiet => !this.reminders.IsBusy && this.activations.Values.All(a => a.IsSettled);
 
 
+    internal bool IsDisposed => Volatile.Read(ref this.disposed) != 0;
+
+
     internal bool IsActive(ActorRegistration registration, string id)
         => this.activations.ContainsKey(new ActorKey(registration, id));
 
@@ -283,15 +288,40 @@ public sealed class ActorSystem : IActorSystem, IAsyncDisposable
 
         this.failures.AddOrUpdate(
             activation.Key,
-            static (_, s) => new ActivationFailure(1, 0, s.Error), // the first failure is retried on the next call
+            static (_, s) => new ActivationFailure(1, 0, s.Now, s.Error), // the first failure is retried on the next call
             static (_, previous, s) =>
             {
                 var failures = previous.Count + 1;
                 var delay = s.Backoff * Math.Min(32, 1L << Math.Min(failures - 2, 5));
-                return new ActivationFailure(failures, s.Now + (long)(delay.TotalSeconds * s.Frequency), s.Error);
+                return new ActivationFailure(failures, s.Now + (long)(delay.TotalSeconds * s.Frequency), s.Now, s.Error);
             },
             (Error: error, Backoff: backoff, Now: this.TimeProvider.GetTimestamp(), Frequency: this.TimeProvider.TimestampFrequency)
         );
+
+        // ids that are never called again would otherwise stay forever - amortized, so a burst costs O(1) per failure
+        if (this.failures.Count >= Volatile.Read(ref this.nextFailurePrune))
+        {
+            this.PruneFailures();
+            Volatile.Write(ref this.nextFailurePrune, Math.Max(MinFailurePrune, this.failures.Count * 2));
+        }
+    }
+
+
+    // a failure older than the longest backoff no longer counts towards the next one
+    void PruneFailures()
+    {
+        if (this.failures.IsEmpty)
+            return;
+
+        var backoff = this.Options.ActivationRetryBackoff;
+        var window = backoff.Ticks > TimeSpan.MaxValue.Ticks / 64 ? TimeSpan.MaxValue : backoff * 64; // twice the longest delay
+        var stale = this.failures
+            .Where(x => this.TimeProvider.GetElapsedTime(x.Value.At) > window)
+            .Select(x => x.Key)
+            .ToList();
+
+        foreach (var key in stale)
+            this.failures.TryRemove(key, out _);
     }
 
 
@@ -326,7 +356,7 @@ public sealed class ActorSystem : IActorSystem, IAsyncDisposable
     }
 
 
-    readonly record struct ActivationFailure(int Count, long RetryAt, Exception Error);
+    readonly record struct ActivationFailure(int Count, long RetryAt, long At, Exception Error);
 
 
     internal void Remove(ActorActivation activation)
@@ -442,13 +472,14 @@ public sealed class ActorSystem : IActorSystem, IAsyncDisposable
 
     void SweepIdle()
     {
-        foreach (var activation in this.activations.Values)
-            if (activation.IsIdle)
-                activation.QueueIdleCheck();
+        foreach (var activation in this.activations.Values.Where(x => x.IsIdle))
+            activation.QueueIdleCheck();
+
+        this.PruneFailures();
     }
 
 
-    void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref this.disposed) != 0, this);
+    void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(this.IsDisposed, this);
 
 
     sealed class EmptyServiceProvider : IServiceProvider

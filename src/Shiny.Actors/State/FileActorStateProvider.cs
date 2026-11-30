@@ -13,7 +13,7 @@ namespace Shiny.Actors;
 /// <remarks>
 /// <list type="bullet">
 /// <item>Writes go to a temp file that is moved into place - a crash mid-write leaves the previous state intact.</item>
-/// <item>The ETag check and the write happen under a lock file, so separate processes sharing the directory are safe.</item>
+/// <item>The ETag check and the write happen under a lock file (one of 256 per actor folder), so separate processes sharing the directory are safe.</item>
 /// <item>Ids are hashed for file names - any id is safe, including on case-insensitive file systems.</item>
 /// </list>
 /// In a MAUI app, put the root under <c>FileSystem.AppDataDirectory</c>.
@@ -129,12 +129,14 @@ public sealed class FileActorStateProvider(string rootDirectory) : IActorStatePr
     }
 
 
-    // beside the state files, not among them: .locks/{file}.lock
+    // beside the state files, not among them: .locks/{00-ff}.lock. Striped, so the folder holds at most 256 lock files
+    // however many states come and go (lock files are never deleted - see AcquireLockAsync); states sharing a stripe
+    // only wait on each other's writes
     static string LockPath(string path)
     {
         var folder = Path.Combine(Path.GetDirectoryName(path)!, ".locks");
         Directory.CreateDirectory(folder);
-        return Path.Combine(folder, Path.GetFileName(path) + ".lock");
+        return Path.Combine(folder, Hash(Path.GetFileName(path))[..2] + ".lock");
     }
 
 

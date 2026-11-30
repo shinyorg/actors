@@ -43,6 +43,9 @@ abstract class MailboxItem
     /// </summary>
     public virtual bool BelongsToInstance => false;
 
+    /// <summary>Counted against <see cref="ActorSystemOptions.MailboxCapacity"/> until it starts - guarded by the activation's lock.</summary>
+    public bool HoldsSlot { get; set; }
+
     /// <summary>For telemetry: "ok", "error" or "cancelled" once executed.</summary>
     public string Outcome { get; protected set; } = "ok";
 

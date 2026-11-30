@@ -41,7 +41,9 @@ public sealed class ActorSystemOptions
     public TimeSpan ActivationRetryBackoff { get; set; } = TimeSpan.FromSeconds(1);
 
     /// <summary>
-    /// 0 (default) is unbounded. A bounded mailbox makes callers wait for room - back pressure instead of memory growth.
+    /// How many calls may wait on one actor; 0 (default) is unbounded. Past it callers wait for room - back pressure
+    /// instead of memory growth. Calls a running turn is waiting on never wait (calls made from inside one of the
+    /// actor's turns, [AlwaysInterleave] calls, a [Reentrant] actor's calls), and a timer tick that finds no room is dropped.
     /// </summary>
     public int MailboxCapacity { get; set; }
 

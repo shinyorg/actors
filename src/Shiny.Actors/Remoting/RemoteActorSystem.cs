@@ -138,10 +138,11 @@ public sealed class RemoteActorReference : IEquatable<RemoteActorReference>
     async ValueTask<byte[]?> SendAsync(ActorMethod method, object?[] arguments, CancellationToken cancellationToken)
     {
         using var activity = ActorTelemetry.StartCall(this.Contract.Name, method.Name, this.Contract.Name, this.Id, ActivityKind.Client, Activity.Current?.Context ?? default);
-        using var timeout = this.system.CallTimeout is { } after && after != Timeout.InfiniteTimeSpan
+        var after = this.system.CallTimeout; // read once - another thread may change it
+        using var timeout = after is { } limit && limit != Timeout.InfiniteTimeSpan
             ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
             : null;
-        timeout?.CancelAfter(this.system.CallTimeout!.Value);
+        timeout?.CancelAfter(after!.Value);
 
         try
         {

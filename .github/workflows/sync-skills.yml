@@ -1,12 +1,9 @@
 name: Sync Skills
 
+# The skill only reaches shinyorg/skills with a release: release.yml calls this once the packages are on NuGet, so the
+# published skill always describes a shipped version. Run it by hand to re-sync.
 on:
-  push:
-    branches:
-      - 'v*'
-    paths:
-      - 'skills/**'
-      - '.github/workflows/sync-skills.yml'
+  workflow_call:
   workflow_dispatch:
 
 jobs:
@@ -73,7 +70,7 @@ jobs:
           body: |
             This PR updates the `shiny` plugin skills from the [Shiny Actors repository](https://github.com/shinyorg/actors).
 
-            **Source branch:** `${{ github.ref_name }}`
+            **Source ref:** `${{ github.ref_name }}`
             **Source commit:** ${{ github.sha }}
             **Triggered by:** @${{ github.actor }}
 

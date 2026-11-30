@@ -166,6 +166,19 @@ public class JobsHardeningTests
 
 
     [Fact]
+    public void UseBackgroundReminders_Works_Beside_Keyed_Services()
+    {
+        // keyed descriptors throw on ImplementationInstance - UseDocumentDb adds one
+        var services = new ServiceCollection()
+            .AddKeyedSingleton("other", new object())
+            .AddShinyActors(x => x.UseBackgroundReminders())
+            .AddShinyActors(x => x.UseBackgroundReminders(r => r with { RunOnForeground = true }));
+
+        Assert.Single(services, x => x.ServiceType == typeof(ActorReminderJob));
+    }
+
+
+    [Fact]
     public async Task The_Job_Does_Nothing_Once_The_System_Is_Disposed()
     {
         var host = new ActorTestHost(services => services.AddSingleton(new Probe()));

@@ -1,13 +1,15 @@
 <Solution>
     <Folder Name="/.Solution/">
-        <File Path=".github/workflows/build.yml" />
+        <File Path=".github/workflows/ci.yml" />
+        <File Path=".github/workflows/release.yml" />
         <File Path=".github/workflows/sync-skills.yml" />
         <File Path="build.slnf" />
-        <File Path="CLAUDE.md" />
+        <File Path="AGENTS.md" />
         <File Path="Directory.Build.props" />
+        <File Path="Directory.Packages.props" />
+        <File Path="global.json" />
         <File Path="nuget.config" />
         <File Path="README.md" />
-        <File Path="version.json" />
         <File Path="skills/shiny-actors/SKILL.md" />
     </Folder>
     <Folder Name="/samples/">
@@ -19,6 +21,7 @@
     <Project Path="src/Shiny.Actors.Discovery/Shiny.Actors.Discovery.csproj" />
     <Project Path="src/Shiny.Actors.DocumentDb/Shiny.Actors.DocumentDb.csproj" />
     <Project Path="src/Shiny.Actors.HttpServer/Shiny.Actors.HttpServer.csproj" />
+    <Project Path="src/Shiny.Actors.Mesh/Shiny.Actors.Mesh.csproj" />
     <Project Path="src/Shiny.Actors.Jobs/Shiny.Actors.Jobs.csproj" />
     <Project Path="src/Shiny.Actors.Notifications/Shiny.Actors.Notifications.csproj" />
     <Project Path="src/Shiny.Actors.SourceGenerators/Shiny.Actors.SourceGenerators.csproj" />

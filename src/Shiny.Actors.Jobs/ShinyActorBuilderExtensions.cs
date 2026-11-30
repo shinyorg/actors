@@ -20,7 +20,12 @@ public static class JobsShinyActorBuilderExtensions
     /// </remarks>
     public static ShinyActorBuilder UseBackgroundReminders(this ShinyActorBuilder builder, Func<JobRegistration, JobRegistration>? configure = null)
     {
-        var registrar = builder.Services.FirstOrDefault(x => x.ImplementationInstance is JobRegistrar)?.ImplementationInstance as JobRegistrar;
+        // keyed descriptors throw on ImplementationInstance, so they're skipped first
+        var registrar = builder.Services
+            .Where(x => !x.IsKeyedService)
+            .Select(x => x.ImplementationInstance)
+            .OfType<JobRegistrar>()
+            .FirstOrDefault();
         if (registrar?.Jobs.ContainsKey(typeof(ActorReminderJob)) != true)
         {
             builder.Services.AddJob<ActorReminderJob>(configure ?? (static r => r));

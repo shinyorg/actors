@@ -1,0 +1,39 @@
+<Project>
+
+    <PropertyGroup>
+        <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    </PropertyGroup>
+
+    <!-- shipping packages -->
+    <ItemGroup>
+        <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="5.12.0" />
+        <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
+        <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.0" />
+        <PackageVersion Include="Microsoft.Extensions.TimeProvider.Testing" Version="11.0.1" />
+        <PackageVersion Include="Shiny.DocumentDb" Version="15.0.0" />
+        <PackageVersion Include="Shiny.Jobs" Version="7.2.2" />
+        <PackageVersion Include="Shiny.Net.Discovery" Version="7.2.2" />
+        <PackageVersion Include="Shiny.Net.HttpServer" Version="3.2.0" />
+        <PackageVersion Include="Shiny.Notifications" Version="7.2.2" />
+        <PackageVersion Include="Shiny.UniversalHubs" Version="3.1.0" />
+    </ItemGroup>
+
+    <!-- tests and samples -->
+    <ItemGroup>
+        <PackageVersion Include="Microsoft.AspNetCore.Components.WebAssembly" Version="11.0.0" />
+        <PackageVersion Include="Microsoft.AspNetCore.Components.WebAssembly.DevServer" Version="11.0.0" />
+        <PackageVersion Include="Microsoft.Extensions.Logging.Debug" Version="11.0.0" />
+        <PackageVersion Include="Microsoft.Maui.Controls" Version="11.0.10" />
+        <PackageVersion Include="Microsoft.Maui.DevFlow.Agent" Version="0.1.0-preview.16.26575.3" />
+        <PackageVersion Include="Shiny.DocumentDb.IndexedDb" Version="15.0.0" />
+        <PackageVersion Include="Shiny.DocumentDb.Sqlite" Version="15.0.0" />
+        <PackageVersion Include="Shiny.Hosting.Maui" Version="7.2.2" />
+        <PackageVersion Include="Shiny.Net.HttpServer.Testing" Version="3.2.0" />
+        <PackageVersion Include="Shiny.UniversalHubs.BluetoothLE" Version="3.1.0" />
+        <PackageVersion Include="Shiny.UniversalHubs.Http" Version="3.1.0" />
+        <PackageVersion Include="Shiny.UniversalHubs.Multipeer" Version="3.1.0" />
+        <PackageVersion Include="Shiny.UniversalHubs.Nearby" Version="3.1.0" />
+        <PackageVersion Include="xunit.v3" Version="4.0.3" />
+    </ItemGroup>
+
+</Project>

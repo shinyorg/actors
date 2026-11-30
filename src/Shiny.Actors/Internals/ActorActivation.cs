@@ -55,6 +55,9 @@ sealed class ActorActivation
     int controlQueued;
     int started;
     int idleCheckQueued;
+    int slotsTaken;        // calls waiting under MailboxCapacity - guarded by sync
+    bool closed;           // guarded by sync
+    TaskCompletionSource? slotFreed;
     DeactivationReason reason = DeactivationReason.Idle;
     Actor? actor;
     AsyncServiceScope? scope;
@@ -78,9 +81,10 @@ sealed class ActorActivation
 
         var capacity = system.Options.MailboxCapacity;
         this.capacity = capacity > 0 ? capacity : int.MaxValue;
-        this.mailbox = capacity > 0
-            ? Channel.CreateBounded<MailboxItem>(new BoundedChannelOptions(capacity) { SingleReader = true, FullMode = BoundedChannelFullMode.Wait })
-            : Channel.CreateUnbounded<MailboxItem>(new UnboundedChannelOptions { SingleReader = true });
+
+        // always drained in full: MailboxCapacity is enforced on the way in (TakeSlotAsync), where a call back into a
+        // running turn can skip it - a bounded channel would hold that call behind the very calls waiting on it
+        this.mailbox = Channel.CreateUnbounded<MailboxItem>(new UnboundedChannelOptions { SingleReader = true });
     }
 
 
@@ -138,22 +142,17 @@ sealed class ActorActivation
         this.Enqueued(item);
         try
         {
-            var writer = this.mailbox.Writer;
-            if (writer.TryWrite(item))
+            if (await this.TakeSlotAsync(item, cancellationToken).ConfigureAwait(false) && this.mailbox.Writer.TryWrite(item))
                 return true;
-
-            while (await writer.WaitToWriteAsync(cancellationToken).ConfigureAwait(false))
-            {
-                if (writer.TryWrite(item))
-                    return true;
-            }
         }
         catch
         {
+            this.ReleaseSlot(item);
             this.Dequeued(item);
             throw;
         }
 
+        this.ReleaseSlot(item);
         this.Dequeued(item);
         return false;
     }
@@ -165,13 +164,93 @@ sealed class ActorActivation
         if (Volatile.Read(ref this.started) != 1)
             return false;
 
+        // a full mailbox drops a tick rather than wait for room
+        if (this.TryTakeSlot(item) != SlotResult.Taken)
+            return false;
+
         // timer ticks come through here too, and the loop counts everything it takes off the mailbox
         this.Enqueued(item);
         if (this.mailbox.Writer.TryWrite(item))
             return true;
 
+        this.ReleaseSlot(item);
         this.Dequeued(item);
         return false;
+    }
+
+
+    enum SlotResult { Taken, Full, Closed }
+
+
+    /// <summary>
+    /// Room for <paramref name="item"/> under <see cref="ActorSystemOptions.MailboxCapacity"/>. Control items, interleaving
+    /// calls and calls made from inside one of this actor's running turns never wait: those turns wait on them.
+    /// </summary>
+    SlotResult TryTakeSlot(MailboxItem item)
+    {
+        lock (this.sync)
+        {
+            if (this.closed)
+                return SlotResult.Closed;
+
+            if (this.capacity == int.MaxValue || item is ControlItem || item.GetMode(this.Registration) == TurnMode.Interleave || this.IsOwnCall(item))
+                return SlotResult.Taken;
+
+            if (this.slotsTaken >= this.capacity)
+                return SlotResult.Full;
+
+            this.slotsTaken++;
+            item.HoldsSlot = true;
+            return SlotResult.Taken;
+        }
+    }
+
+
+    async ValueTask<bool> TakeSlotAsync(MailboxItem item, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            Task freed;
+            lock (this.sync)
+            {
+                var result = this.TryTakeSlot(item);
+                if (result != SlotResult.Full)
+                    return result == SlotResult.Taken;
+
+                this.slotFreed ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+                freed = this.slotFreed.Task;
+            }
+            await freed.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+
+    // the item started, was set aside, or never made it in
+    void ReleaseSlot(MailboxItem item)
+    {
+        lock (this.sync)
+        {
+            if (!item.HoldsSlot)
+                return;
+
+            item.HoldsSlot = false;
+            this.slotsTaken--;
+            this.slotFreed?.TrySetResult();
+            this.slotFreed = null;
+        }
+    }
+
+
+    // nothing more gets in: callers waiting for room go back to PostAsync, which waits for the next activation
+    void CloseMailbox()
+    {
+        this.mailbox.Writer.TryComplete();
+        lock (this.sync)
+        {
+            this.closed = true;
+            this.slotFreed?.TrySetResult();
+            this.slotFreed = null;
+        }
     }
 
 
@@ -273,7 +352,7 @@ sealed class ActorActivation
                 this.Logger.LogError(ex, "Actor {Actor} failed to activate", this);
                 this.stopping = true;
                 this.System.ActivationFailed(this, ex); // before Completion, so callers retrying see the backoff
-                this.mailbox.Writer.TryComplete();
+                this.CloseMailbox();
                 this.FailPending(ex);
                 this.DisposeTimersAndSubscriptions(); // OnActivateAsync may have started some before it threw
                 await this.DisposeInstanceAsync().ConfigureAwait(false);
@@ -306,7 +385,8 @@ sealed class ActorActivation
     /// </summary>
     void HandOver()
     {
-        if (this.deferred.Count > 0 && !this.Registration.IsStatelessWorker)
+        // once the system is disposed, RepostDeferredAsync fails them instead of starting a new activation
+        if (this.deferred.Count > 0 && !this.Registration.IsStatelessWorker && !this.System.IsDisposed)
         {
             var successor = new ActorActivation(this.System, this.Registration, this.Id);
             successor.Seed(this.deferred);
@@ -350,10 +430,8 @@ sealed class ActorActivation
 
             lock (this.sync)
             {
-                // taken off the mailbox and queued in one step, so Load never sees a call in neither place.
-                // A bounded mailbox is only drained as far as its capacity - the rest wait in the channel, so
-                // callers past it wait too (back pressure) instead of the queue growing behind its back.
-                while (this.pending.Count < this.capacity && reader.TryRead(out var item))
+                // taken off the mailbox and queued in one step, so Load never sees a call in neither place
+                while (reader.TryRead(out var item))
                     this.Accept(item);
 
                 this.Pump();
@@ -362,7 +440,7 @@ sealed class ActorActivation
                 if (this.stopping && quiet)
                 {
                     // nothing of ours is running, so nothing can still call us: close, and set aside what's left
-                    this.mailbox.Writer.TryComplete();
+                    this.CloseMailbox();
                     while (reader.TryRead(out var late))
                     {
                         this.Dequeued(late);
@@ -375,11 +453,7 @@ sealed class ActorActivation
                     return;
             }
 
-            bool full;
-            lock (this.sync)
-                full = this.pending.Count >= this.capacity;
-
-            if (mailOpen && !full)
+            if (mailOpen)
             {
                 mailWait ??= reader.WaitToReadAsync().AsTask();
                 if (await Task.WhenAny(mailWait, signal).ConfigureAwait(false) == mailWait)
@@ -448,6 +522,7 @@ sealed class ActorActivation
     // under sync
     void StartTurn(MailboxItem item, TurnMode mode)
     {
+        this.ReleaseSlot(item);
         var node = new CallChain(this, item.Chain);
         this.running.Add(node);
         if (mode == TurnMode.Exclusive)
@@ -491,15 +566,10 @@ sealed class ActorActivation
         => this.exclusiveTurn is null && item.Chain is { } chain && this.readers.Any(chain.Contains);
 
 
-    // under sync: a call made from inside one of this activation's running turns
+    // under sync: a call made from inside one of this activation's running turns - also when it went through another
+    // process first, where the chain comes back as remote nodes that only match by id
     bool IsOwnCall(MailboxItem item)
-    {
-        for (var c = item.Chain; c is not null; c = c.Parent)
-            if (this.running.Contains(c))
-                return true;
-
-        return false;
-    }
+        => item.Chain is { } chain && this.running.Any(chain.Contains);
 
 
     void Enqueued(MailboxItem item)
@@ -530,6 +600,7 @@ sealed class ActorActivation
 
     void Defer(MailboxItem item)
     {
+        this.ReleaseSlot(item);
         if (item is ControlItem)
             return;
 
@@ -663,7 +734,7 @@ sealed class ActorActivation
         var finished = true;
         try
         {
-            var timeout = this.System.Options.DeactivationTimeout;
+            var timeout = Limit(this.System.Options.DeactivationTimeout);
             using var cts = new CancellationTokenSource(timeout, this.System.TimeProvider);
             var deactivating = this.RunOnSchedulerAsync(ct => this.actor!.OnDeactivateAsync(this.reason, ct), cts.Token).AsTask();
 
@@ -671,7 +742,7 @@ sealed class ActorActivation
             if (timeout == Timeout.InfiniteTimeSpan)
                 await deactivating.ConfigureAwait(false);
             else
-                await deactivating.WaitAsync(timeout + TimeSpan.FromSeconds(1), TimeProvider.System).ConfigureAwait(false); // wall-clock, like CallTimeout
+                await deactivating.WaitAsync(Grace(timeout), TimeProvider.System).ConfigureAwait(false); // wall-clock, like CallTimeout
         }
         catch (TimeoutException)
         {
@@ -701,6 +772,14 @@ sealed class ActorActivation
         ActorTelemetry.Deactivations.Add(1, this.actorTag, new("reason", this.reason.ToString()));
         this.Logger.LogDebug("Actor {Actor} deactivated ({Reason})", this, this.reason);
     }
+
+
+    // timers take at most ~49 days; anything past that (TimeSpan.MaxValue included) means no limit
+    static TimeSpan Limit(TimeSpan timeout)
+        => timeout == Timeout.InfiniteTimeSpan || timeout.TotalMilliseconds >= uint.MaxValue - 2_000d ? Timeout.InfiniteTimeSpan : timeout;
+
+    // a second past a timeout already through Limit
+    static TimeSpan Grace(TimeSpan timeout) => timeout + TimeSpan.FromSeconds(1);
 
 
     void DisposeTimersAndSubscriptions()
@@ -779,6 +858,7 @@ sealed class ActorActivation
         var error = new InvalidOperationException($"Actor '{this}' failed to activate: {ex.Message}", ex);
         while (this.mailbox.Reader.TryRead(out var item))
         {
+            this.ReleaseSlot(item);
             this.Dequeued(item);
             item.Fail(error);
             if (item.IsOneWay)

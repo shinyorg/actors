@@ -89,87 +89,12 @@ public sealed class ActorGenerator : IIncrementalGenerator
         var contracts = new[] { symbol }.Concat(symbol.AllInterfaces.Where(IsActorInterface));
         foreach (var contract in contracts)
         {
+            // default implementations and non-abstract statics need nothing from the proxy
             var declaring = contract.ToDisplayString(TypeOfFormat);
-            foreach (var member in contract.GetMembers())
-            {
-                if (!member.IsAbstract)
-                    continue; // default implementations and non-abstract statics need nothing from the proxy
-
-                var memberLocation = member.Locations.FirstOrDefault(x => x.IsInSource) ?? location;
-                if (member is not IMethodSymbol { MethodKind: MethodKind.Ordinary } method)
-                {
-                    if (member is IMethodSymbol { AssociatedSymbol: not null })
-                        continue; // accessors - reported on the property/event itself
-
-                    diagnostics.Add(DiagnosticInfo.Create(Diagnostics.UnsupportedMember, memberLocation, member.Name, "only methods are supported"));
-                    continue;
-                }
-                if (method.IsStatic)
-                {
-                    diagnostics.Add(DiagnosticInfo.Create(Diagnostics.UnsupportedMember, memberLocation, method.Name, "static abstract members are not supported"));
-                    continue;
-                }
-                if (method.IsGenericMethod)
-                {
-                    diagnostics.Add(DiagnosticInfo.Create(Diagnostics.UnsupportedMember, memberLocation, method.Name, "generic methods are not supported"));
-                    continue;
-                }
-                if (method.Parameters.Any(p => p.RefKind != RefKind.None))
-                {
-                    diagnostics.Add(DiagnosticInfo.Create(Diagnostics.UnsupportedMember, memberLocation, method.Name, "ref, out and in parameters cannot cross an actor boundary"));
-                    continue;
-                }
-
-                var kind = GetReturnKind(method.ReturnType, out var resultType, out var resultTypeOf);
-                if (kind is null)
-                {
-                    diagnostics.Add(DiagnosticInfo.Create(Diagnostics.UnsupportedReturnType, memberLocation, method.Name, method.ReturnType.ToDisplayString()));
-                    continue;
-                }
-
-                var oneWay = method.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "Shiny.Actors.OneWayAttribute");
-                if (oneWay && kind is ReturnKind.TaskOfT or ReturnKind.ValueTaskOfT)
-                {
-                    diagnostics.Add(DiagnosticInfo.Create(Diagnostics.OneWayReturnsValue, memberLocation, method.Name));
-                    continue;
-                }
-
-                var parameters = method.Parameters
-                    .Select(p =>
-                    {
-                        var token = IsCancellationToken(p.Type, out var nullableToken);
-                        return new ParameterModel(
-                            p.Type.ToDisplayString(TypeFormat),
-                            p.Type.ToDisplayString(TypeOfFormat),
-                            "@" + p.Name,
-                            token,
-                            nullableToken,
-                            AcceptsNull(p.Type, p.NullableAnnotation),
-                            !token && DeclaredInSource(p.Type, 0)
-                        );
-                    })
-                    .ToEquatable();
-
-                if (oneWay && parameters.Any(p => p.IsCancellationToken))
-                    diagnostics.Add(DiagnosticInfo.Create(Diagnostics.OneWayCancellationToken, memberLocation, method.Name));
-
-                var result = kind is ReturnKind.TaskOfT or ReturnKind.ValueTaskOfT ? ((INamedTypeSymbol)method.ReturnType).TypeArguments[0] : null;
-                methods.Add(new MethodModel(
-                    declaring,
-                    method.Name,
-                    method.Name,
-                    method.ReturnType.ToDisplayString(TypeFormat),
-                    kind.Value,
-                    resultType,
-                    resultTypeOf,
-                    parameters,
-                    oneWay,
-                    HasAttribute(method, "Shiny.Actors.AlwaysInterleaveAttribute"),
-                    HasAttribute(method, "Shiny.Actors.ReadOnlyAttribute"),
-                    result is not null && DeclaredInSource(result, 0),
-                    LocationInfo.From(memberLocation)
-                ));
-            }
+            methods.AddRange(contract.GetMembers()
+                .Where(x => x.IsAbstract)
+                .Select(x => GetMethod(x, declaring, location, diagnostics))
+                .OfType<MethodModel>());
         }
 
         // overloads need a key that tells them apart on the wire
@@ -186,6 +111,84 @@ public sealed class ActorGenerator : IIncrementalGenerator
 
         var wireName = GetAttributeString(symbol, "Shiny.Actors.ActorNameAttribute") ?? symbol.ToDisplayString();
         return new InterfaceModel(fullName, wireName, SafeName(fullName) + "_ActorProxy", keyed.ToEquatable(), diagnostics.ToEquatable(), LocationInfo.From(location));
+    }
+
+
+    // null when the member can't be proxied - reported in diagnostics, except accessors (reported on the property/event)
+    static MethodModel? GetMethod(ISymbol member, string declaring, Location location, List<DiagnosticInfo> diagnostics)
+    {
+        var memberLocation = member.Locations.FirstOrDefault(x => x.IsInSource) ?? location;
+        if (member is not IMethodSymbol { MethodKind: MethodKind.Ordinary } method)
+        {
+            if (member is not IMethodSymbol { AssociatedSymbol: not null })
+                diagnostics.Add(DiagnosticInfo.Create(Diagnostics.UnsupportedMember, memberLocation, member.Name, "only methods are supported"));
+            return null;
+        }
+        if (method.IsStatic)
+        {
+            diagnostics.Add(DiagnosticInfo.Create(Diagnostics.UnsupportedMember, memberLocation, method.Name, "static abstract members are not supported"));
+            return null;
+        }
+        if (method.IsGenericMethod)
+        {
+            diagnostics.Add(DiagnosticInfo.Create(Diagnostics.UnsupportedMember, memberLocation, method.Name, "generic methods are not supported"));
+            return null;
+        }
+        if (method.Parameters.Any(p => p.RefKind != RefKind.None))
+        {
+            diagnostics.Add(DiagnosticInfo.Create(Diagnostics.UnsupportedMember, memberLocation, method.Name, "ref, out and in parameters cannot cross an actor boundary"));
+            return null;
+        }
+
+        var kind = GetReturnKind(method.ReturnType, out var resultType, out var resultTypeOf);
+        if (kind is null)
+        {
+            diagnostics.Add(DiagnosticInfo.Create(Diagnostics.UnsupportedReturnType, memberLocation, method.Name, method.ReturnType.ToDisplayString()));
+            return null;
+        }
+
+        var oneWay = method.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == "Shiny.Actors.OneWayAttribute");
+        if (oneWay && kind is ReturnKind.TaskOfT or ReturnKind.ValueTaskOfT)
+        {
+            diagnostics.Add(DiagnosticInfo.Create(Diagnostics.OneWayReturnsValue, memberLocation, method.Name));
+            return null;
+        }
+
+        var parameters = method.Parameters
+            .Select(p =>
+            {
+                var token = IsCancellationToken(p.Type, out var nullableToken);
+                return new ParameterModel(
+                    p.Type.ToDisplayString(TypeFormat),
+                    p.Type.ToDisplayString(TypeOfFormat),
+                    "@" + p.Name,
+                    token,
+                    nullableToken,
+                    AcceptsNull(p.Type, p.NullableAnnotation),
+                    !token && DeclaredInSource(p.Type, 0)
+                );
+            })
+            .ToEquatable();
+
+        if (oneWay && parameters.Any(p => p.IsCancellationToken))
+            diagnostics.Add(DiagnosticInfo.Create(Diagnostics.OneWayCancellationToken, memberLocation, method.Name));
+
+        var result = kind is ReturnKind.TaskOfT or ReturnKind.ValueTaskOfT ? ((INamedTypeSymbol)method.ReturnType).TypeArguments[0] : null;
+        return new MethodModel(
+            declaring,
+            method.Name,
+            method.Name,
+            method.ReturnType.ToDisplayString(TypeFormat),
+            kind.Value,
+            resultType,
+            resultTypeOf,
+            parameters,
+            oneWay,
+            HasAttribute(method, "Shiny.Actors.AlwaysInterleaveAttribute"),
+            HasAttribute(method, "Shiny.Actors.ReadOnlyAttribute"),
+            result is not null && DeclaredInSource(result, 0),
+            LocationInfo.From(memberLocation)
+        );
     }
 
 
@@ -366,10 +369,8 @@ public sealed class ActorGenerator : IIncrementalGenerator
 
                 for (var t = named; t is not null && t.SpecialType != SpecialType.System_Object; t = t.BaseType)
                 {
-                    foreach (var member in t.GetMembers())
+                    foreach (var member in t.GetMembers().Where(x => !x.IsStatic && x.DeclaredAccessibility == Accessibility.Public))
                     {
-                        if (member.IsStatic || member.DeclaredAccessibility != Accessibility.Public)
-                            continue;
                         if (member is IPropertySymbol { IsIndexer: false } property)
                             Reach(property.Type, seen);
                         else if (member is IFieldSymbol field)

@@ -158,11 +158,11 @@ sealed class ActorStreamHub(ActorSystem system, ILogger logger)
 
         await foreach (var live in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
         {
-            if (live.Sequence <= last)
-                continue;
-
-            last = live.Sequence;
-            yield return live;
+            if (live.Sequence > last)
+            {
+                last = live.Sequence;
+                yield return live;
+            }
         }
     }
 

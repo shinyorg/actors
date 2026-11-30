@@ -52,8 +52,7 @@ public class RuntimeHardeningTests
         var holding = actor.Hold();
         await probe.Holding.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
 
-        await actor.Note("queued").AsTask().WaitAsync(TimeSpan.FromSeconds(5), Ct);   // the dispatcher's queue
-        await actor.Note("mailbox").AsTask().WaitAsync(TimeSpan.FromSeconds(5), Ct);  // the mailbox's one slot
+        await actor.Note("queued").AsTask().WaitAsync(TimeSpan.FromSeconds(5), Ct);   // the one slot
         var waiting = actor.Note("waits").AsTask();
         await Task.Delay(100, Ct);
         Assert.False(waiting.IsCompleted, "a full mailbox lets the caller through");
@@ -61,6 +60,111 @@ public class RuntimeHardeningTests
         probe.Released.SetResult();
         await waiting.WaitAsync(TimeSpan.FromSeconds(5), Ct);
         await holding.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+    }
+
+
+    [Fact]
+    public async Task A_Call_Back_Into_A_Running_Turn_Is_Not_Held_By_A_Full_Mailbox()
+    {
+        var (actors, probe, _) = Create(o => o.MailboxCapacity = 1);
+        var shelf = actors.Get<IShelf>("full");
+
+        var reading = shelf.ReadViaFriend("full-friend");  // read-only, waits for Released, then friend calls Peek back
+        await probe.Holding.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        var first = shelf.Put("x");                        // takes the one slot, queued behind the reader
+        var second = shelf.Put("y");                       // waits for room
+        await Task.Delay(50, Ct);
+        Assert.False(second.IsCompleted);
+        probe.Released.SetResult();
+
+        // the call back used to wait for room behind the puts, which waited on the reader, which waited on it
+        Assert.Equal("empty", await reading.WaitAsync(TimeSpan.FromSeconds(5), Ct));
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(5), Ct);
+    }
+
+
+    [Fact]
+    public async Task A_Snapshot_Never_Includes_Events_That_Are_Not_In_The_Log()
+    {
+        var store = new BlockingEventStore { FailSecondAppend = true };
+        var (actors, _, _) = Create(o => o.EventStore = store);
+        var journal = actors.Get<ISnapshottingJournal>("snap");
+
+        var first = journal.AddAndConfirm("a");      // its append blocks
+        await store.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        var second = journal.AddAndConfirm("b");     // [Reentrant]: raises "b" while the first append is in flight
+        await Task.Delay(50, Ct);
+        store.Release.SetResult();
+        await first.WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        await Assert.ThrowsAsync<IOException>(() => second.WaitAsync(TimeSpan.FromSeconds(5), Ct)); // "b" never reaches the log
+
+        await actors.DeactivateAsync<ISnapshottingJournal>("snap");
+
+        // the snapshot after the first append used to hold "b" already, so it came back from nowhere
+        Assert.Equal(["a"], await actors.Get<ISnapshottingJournal>("snap").Tags());
+    }
+
+
+    [Fact]
+    public async Task Old_Activation_Failures_Are_Forgotten()
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 10, 1, 9, 0, 0, TimeSpan.Zero));
+        var (actors, probe, _) = Create(o =>
+        {
+            o.TimeProvider = time;
+            o.ActivationRetryBackoff = TimeSpan.FromMinutes(1);
+        });
+        probe.ActivationFailuresLeft = 10;
+        var flaky = actors.Get<IFlaky>("old");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => flaky.Hello());
+        await WaitUntil(() => actors.ActivationCount == 0);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => flaky.Hello()); // the second failure starts the backoff
+        await WaitUntil(() => actors.ActivationCount == 0);
+
+        time.Advance(TimeSpan.FromMinutes(65)); // past twice the longest backoff - the idle sweep forgets the failures
+        await Assert.ThrowsAsync<InvalidOperationException>(() => flaky.Hello());
+        await WaitUntil(() => actors.ActivationCount == 0);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => flaky.Hello()); // a first failure again: retried
+
+        Assert.Equal(6, Volatile.Read(ref probe.ActivationFailuresLeft)); // constructed four times
+    }
+
+
+    [Fact]
+    public async Task A_Reminder_Observer_Can_Change_Reminders()
+    {
+        var observer = new ChainingObserver();
+        var (actors, _, _) = Create(o => o.AddReminderObserver(observer));
+        observer.Actors = actors;
+
+        // the observer registers "second" on another actor while it is told about "first" - it used to wait for the
+        // reminder lock its own notification was holding
+        await actors.Get<IReminderChain>("one").Add("first").WaitAsync(TimeSpan.FromSeconds(5), Ct);
+        Assert.Equal(["first", "second"], observer.Heard.Order());
+    }
+
+
+    [Fact]
+    public async Task The_File_Store_Keeps_A_Bounded_Number_Of_Lock_Files()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "shiny-actors-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var provider = new FileActorStateProvider(root);
+            for (var i = 0; i < 300; i++)
+            {
+                var key = new ActorStateKey("locks", "id" + i);
+                var etag = await provider.WriteAsync(key, new CounterState { Count = i }, TestJson.Default.CounterState, null, Ct);
+                await provider.ClearAsync(key, etag, Ct);
+            }
+
+            Assert.InRange(Directory.GetFiles(Path.Combine(root, "locks", ".locks")).Length, 1, 256);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
     }
 
 
@@ -229,6 +333,22 @@ public class RuntimeHardeningTests
     }
 
 
+    sealed class ChainingObserver : IActorReminderObserver
+    {
+        public IActorSystem? Actors { get; set; }
+        public ConcurrentQueue<string> Heard { get; } = new();
+
+        public async ValueTask OnScheduledAsync(ActorReminder reminder, CancellationToken cancellationToken)
+        {
+            this.Heard.Enqueue(reminder.Name);
+            if (reminder.Name == "first")
+                await this.Actors!.Get<IReminderChain>("two").Add("second").WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+        }
+
+        public ValueTask OnRemovedAsync(ActorReminder reminder, CancellationToken cancellationToken) => default;
+    }
+
+
     sealed class CountingObserver : IActorReminderObserver
     {
         int scheduled;
@@ -253,17 +373,21 @@ public class RuntimeHardeningTests
         public TaskCompletionSource Blocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool FailTrim { get; init; }
+        public bool FailSecondAppend { get; init; }
 
         public IAsyncEnumerable<StoredEvent> ReadAsync(ActorStateKey key, long afterVersion, CancellationToken cancellationToken)
             => this.inner.ReadAsync(key, afterVersion, cancellationToken);
 
         public async ValueTask<long> AppendAsync(ActorStateKey key, long expectedVersion, IReadOnlyList<ReadOnlyMemory<byte>> events, DateTimeOffset timestamp, CancellationToken cancellationToken)
         {
-            if (!this.FailTrim && Interlocked.Increment(ref this.appends) == 1)
+            var append = this.FailTrim ? 0 : Interlocked.Increment(ref this.appends);
+            if (append == 1)
             {
                 this.Blocked.TrySetResult();
                 await this.Release.Task.ConfigureAwait(false);
             }
+            if (append == 2 && this.FailSecondAppend)
+                throw new IOException("disk full");
             return await this.inner.AppendAsync(key, expectedVersion, events, timestamp, cancellationToken).ConfigureAwait(false);
         }
 
@@ -330,6 +454,44 @@ public class InterleavedJournalActor : JournaledActor<TagState, TagAdded>, IInte
     }
 
     public Task<string[]> Tags() => Task.FromResult(this.State.Tags.ToArray());
+}
+
+
+public interface ISnapshottingJournal : IActor
+{
+    Task AddAndConfirm(string tag);
+    Task<string[]> Tags();
+}
+
+
+[Reentrant]
+public class SnapshottingJournalActor : JournaledActor<TagState, TagAdded>, ISnapshottingJournal
+{
+    protected override int SnapshotEvery => 1;
+
+    protected override void Apply(TagState state, TagAdded @event) => state.Tags.Add(@event.Tag);
+
+    public async Task AddAndConfirm(string tag)
+    {
+        this.RaiseEvent(new TagAdded(tag));
+        await this.ConfirmEventsAsync();
+    }
+
+    public Task<string[]> Tags() => Task.FromResult(this.State.Tags.ToArray());
+}
+
+
+public interface IReminderChain : IActor
+{
+    Task Add(string name);
+}
+
+
+public class ReminderChainActor : Actor, IReminderChain, IRemindable
+{
+    public Task Add(string name) => this.RegisterReminderAsync(name, TimeSpan.FromHours(1)).AsTask();
+
+    public ValueTask ReceiveReminderAsync(ReminderTick tick, CancellationToken cancellationToken) => default;
 }
 
 

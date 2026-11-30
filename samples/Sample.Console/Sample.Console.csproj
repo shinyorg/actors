@@ -2,16 +2,14 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <PublishAot>true</PublishAot>
     <IsPackable>false</IsPackable>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.14" />
-    <PackageReference Include="Shiny.DocumentDb.Sqlite" Version="14.1.0" />
-    <!-- GHSA-2m69-gcr7-jv3q: Shiny.DocumentDb.Sqlite 14.1.0 still pulls in 2.1.11; 2.1.12+ is patched -->
-    <PackageReference Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.14" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="Shiny.DocumentDb.Sqlite" />
   </ItemGroup>
 
   <ItemGroup>

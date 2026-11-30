@@ -9,6 +9,7 @@
             "src\\Shiny.Actors.Jobs\\Shiny.Actors.Jobs.csproj",
             "src\\Shiny.Actors.Notifications\\Shiny.Actors.Notifications.csproj",
             "src\\Shiny.Actors.Discovery\\Shiny.Actors.Discovery.csproj",
+            "src\\Shiny.Actors.Mesh\\Shiny.Actors.Mesh.csproj",
             "src\\Shiny.Actors.Testing\\Shiny.Actors.Testing.csproj"
         ]
     }

@@ -51,11 +51,8 @@ public sealed class ReminderNotificationObserver(
                 await notifications.Cancel(stale.Id).ConfigureAwait(false);
 
             var kept = pending.Where(x => wanted.ContainsKey(x.Id) && Matches(x, reminder.Notification!)).Select(x => x.Id).ToHashSet();
-            foreach (var (id, dueAt) in wanted)
+            foreach (var (id, dueAt) in wanted.Where(x => !kept.Contains(x.Key)))
             {
-                if (kept.Contains(id))
-                    continue;
-
                 await notifications.Send(Build(reminder, id, dueAt)).ConfigureAwait(false);
                 logger?.LogDebug("Scheduled notification {Id} for reminder {Reminder} at {DueAt}", id, reminder.Name, dueAt);
             }

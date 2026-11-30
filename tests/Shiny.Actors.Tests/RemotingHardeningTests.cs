@@ -204,7 +204,7 @@ public class RemotingHardeningTests
     public async Task Stream_Keys_Are_Authorized_For_Publish_And_Subscribe_Separately()
     {
         await using var served = await StartAsync(o => o.ExposeStream<Note>(a =>
-            a.Access == Net.HttpServer.ActorStreamAccess.Subscribe || a.Key.StartsWith("public-", StringComparison.Ordinal)));
+            a.Access == ActorStreamAccess.Subscribe || a.Key.StartsWith("public-", StringComparison.Ordinal)));
         using var remote = served.Remote();
         using var http = served.Raw();
         var stream = ActorWire.EncodeSegment(ActorWire.StreamName(typeof(Note)));
@@ -284,6 +284,8 @@ public class RemotingHardeningTests
         request.Headers.Add("traceparent", $"00-{traceId}-{ActivitySpanId.CreateRandom()}-01");
         Assert.Equal(HttpStatusCode.NotFound, (await http.SendAsync(request, Ct)).StatusCode);
 
+        // the server span ends once the response is written, which can be just after the client has it
+        await Eventually(() => { lock (names) return Task.FromResult(names.Count); }, c => c > 0, "the server span ends");
         lock (names)
             Assert.Equal(["Shiny.Actors.Tests.ICounter/(unknown)"], names);
     }

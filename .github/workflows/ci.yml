@@ -1,23 +1,22 @@
-name: Build
+name: CI
 
+# Every push to main, and every pull request into it: build, test, verify NativeAOT and pack the way a release does,
+# without publishing. Releases come from tags - see release.yml. Toolchain pins match release.yml - bump them together.
 on:
   workflow_dispatch:
-    inputs:
-      logLevel:
-        description: 'Log level'
-        required: true
-        default: 'warning'
   push:
-    branches:
-    - main
-    - v*
+    branches: [ main ]
     paths-ignore:
       - 'skills/**'
       - 'docs/**'
   pull_request:
+    branches: [ main ]
     paths-ignore:
       - 'skills/**'
       - 'docs/**'
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -25,23 +24,11 @@ concurrency:
 
 jobs:
   build:
-    # Nerdbank.GitVersioning appends Git*Version lines to $GITHUB_ENV once per project. With parallel MSBuild (-m) the
-    # worker processes race on that file and tear lines, which the runner then rejects. Nothing here consumes them.
-    #
-    # PublicRelease applies to every step: the Test and AOT steps rebuild the src projects, and anything they packed
-    # would otherwise carry a non-public (1.x.y-g<commit>) version next to the real one.
-    #
-    # EnableWindowsTargeting is job-wide for the same reason: every step that restores (test, publish, build) must see
-    # the same TargetFrameworks, or it rewrites Shiny.Actors.Notifications' project.assets.json without the Windows
-    # target and the --no-build Pack fails with NETSDK1005.
+    # EnableWindowsTargeting is job-wide: every step that restores (test, publish, build) must see the same
+    # TargetFrameworks, or it rewrites Shiny.Actors.Notifications' project.assets.json without the Windows target and
+    # the --no-build Pack fails with NETSDK1005.
     env:
-      NBGV_SetCloudBuildVersionVars: false
-      PublicRelease: true
       EnableWindowsTargeting: true
-
-    permissions:
-      id-token: write   # required for NuGet trusted publishing (OIDC)
-      contents: read
 
     # macOS: Shiny.Actors.Notifications targets iOS, Android and Mac Catalyst, and the samples include a MAUI app.
     # EnableWindowsTargeting (job env) adds its Windows target too - drop it and the package silently ships without a Windows lib.
@@ -50,14 +37,16 @@ jobs:
     steps:
     - name: Checkout
       uses: actions/checkout@v7
-      with:
-          fetch-depth: 0   # nbgv computes {height} from full history
 
-    - name: Setup .NET 10.0
+    - name: Setup .NET
       uses: actions/setup-dotnet@v6
       with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.100'
           workloads: maui-ios, maui-android, maui-maccatalyst, maui-windows, wasm-tools
+
+    # the xcode-27 image still defaults to Xcode 26, while the net11 workloads ship the 27.x iOS/Mac Catalyst packs
+    - name: Select Xcode 27.1
+      run: sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer && xcodebuild -version
 
     - name: Build
       run: dotnet build build.slnf /restore -m -property:Configuration=Release
@@ -96,14 +85,3 @@ jobs:
           artifacts/*.nupkg
           artifacts/*.snupkg
         retention-days: 5
-
-    - name: NuGet Login (OIDC)
-      id: nuget-login
-      if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/v')) }}
-      uses: NuGet/login@v1
-      with:
-        user: aritchie
-
-    - name: Publish NuGets
-      if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/v')) }}
-      run: dotnet nuget push "artifacts/*.nupkg" --source https://api.nuget.org/v3/index.json --api-key ${{ steps.nuget-login.outputs.NUGET_API_KEY }} --skip-duplicate

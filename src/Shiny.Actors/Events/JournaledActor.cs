@@ -200,8 +200,10 @@ sealed class Journal<TState, TEvent> : IActorStateBinding
             // only what was written: an interleaved turn may have raised more while the append was in flight
             this.pending.RemoveRange(0, json.Count);
 
+            // State includes events still pending - a snapshot of it labelled Version would replay them twice, so
+            // wait for a confirm that leaves nothing pending (the interval stays crossed until then)
             var every = this.owner.SnapshotInterval;
-            if (every > 0 && this.Version - this.snapshotVersion >= every)
+            if (every > 0 && this.pending.Count == 0 && this.Version - this.snapshotVersion >= every)
                 await this.WriteSnapshotAsync(cancellationToken).ConfigureAwait(false);
         }
         finally

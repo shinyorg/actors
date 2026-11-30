@@ -1,6 +1,24 @@
 # Plan: multi-device routing ("the mesh")
 
-Status: **parked** · 2026-10-02 · design: [multi-device-routing.md](multi-device-routing.md)
+Status: **transport built, routing parked** · 2026-11-30 · design: [multi-device-routing.md](multi-device-routing.md)
+
+## Built (2026-11-30): `Shiny.Actors.Mesh`
+
+The transport and the trust layer exist, on Shiny.UniversalHubs rather than HttpServer + mDNS:
+
+- One hub per device (`IActorMeshHub`, `server.AddActorMesh(...)`) carries calls, publishes and durable-resumable
+  stream subscriptions over every Universal Hubs transport (Bluetooth LE, HTTP/WebSocket, Multipeer, Nearby).
+  Universal Hubs supplies discovery (merged across transports), liveness and resume, which phase 1 planned to build.
+- Clients are `RemoteActorSystem` over `ActorMeshTransport` (`client.CreateActorSystem(credentials)`), so nothing in
+  core changed: `IActorTransport` and `ActorDispatcher` were enough. The call chain crosses, so cross-device deadlocks
+  already fail with 409.
+- Authentication: a single-use challenge per connection, bound to the host id and connection id; the built-in
+  shared-key scheme (HMAC-SHA256, HKDF-derived key) is mutual - the host proves the key back. Pluggable
+  (`IActorMeshAuthenticator` / `IActorMeshCredentials`) for per-pair keys or server-issued tokens. Unauthenticated
+  connections are closed after `AuthenticationTimeout`.
+- Not built: per-message signing (the connection is authenticated, not each message; an active relay on an
+  unencrypted link could act on an authenticated connection), and everything below that routes calls between more
+  than two devices.
 
 Pick-up order: answer the decisions, build phase 0, then go phase by phase. Each phase ends green (all tests
 passing, console sample still NativeAOT with zero warnings) and can ship on its own.
@@ -10,10 +28,10 @@ passing, console sample still NativeAOT with zero warnings) and can ship on its 
 | # | Question | Default if undecided | Affects |
 |---|---|---|---|
 | D1 | Target topology: peer-to-peer phones, a hub with satellites, or both? | Both; build `Local`/`Explicit` first | Phase 5 priority |
-| D2 | Trust: one shared mesh key, or per-pair keys from pairing? | Shared key; the sample hands it out via pairing | Phase 1 security |
+| D2 | Trust: one shared mesh key, or per-pair keys from pairing? | Shared key built in (mutual challenge-response); per-pair keys fit `IActorMeshAuthenticator` when wanted | Phase 1 security |
 | D3 | Will a real deployment have shared storage (Postgres/Cosmos)? | No, so phase 5 waits | Phase 5 |
-| D4 | Package split: `Shiny.Actors.Mesh` (HttpServer + Discovery), with only the seam in core? | Yes | All |
-| D5 | Fold `Shiny.Actors.Discovery` into Mesh, or keep it as a standalone helper? | Fold it in; Mesh uses it | Phase 1 |
+| D4 | Package split: `Shiny.Actors.Mesh` (HttpServer + Discovery), with only the seam in core? | **Decided:** `Shiny.Actors.Mesh` on Shiny.UniversalHubs; no core changes were needed | All |
+| D5 | Fold `Shiny.Actors.Discovery` into Mesh, or keep it as a standalone helper? | **Decided:** keep it standalone for HTTP remoting; Mesh uses Universal Hubs' own discovery | Phase 1 |
 
 ## Phase 0: groundwork (core, no behavior change)
 
