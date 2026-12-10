@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using Shiny.DocumentDb;
 
 namespace Shiny.Actors.DocumentDb;
@@ -103,8 +104,35 @@ public static class ActorDocumentStoreOptionsExtensions
         mappings.MapIdProperty<ActorEventStreamDocument>(nameof(ActorEventStreamDocument.Id));
         mappings.MapVersionProperty<ActorStateDocument>(nameof(ActorStateDocument.Version), d => d.Version, (d, v) => d.Version = v);
         mappings.MapVersionProperty<ActorEventStreamDocument>(nameof(ActorEventStreamDocument.Revision), d => d.Revision, (d, v) => d.Revision = v);
+
+        // The actor documents are always written with ActorDocumentsJsonContext, whatever the store's own options say.
+        // Left alone, the store works out where the version lives from its options - "version" on a camel-cased
+        // IndexedDB store - while the document says "Version", so the version reads as 0 and every other write is a
+        // conflict. Pinning the path to the name the context actually writes keeps the two in step on any store.
+        PinVersionPath(mappings, typeof(ActorStateDocument), ActorDocumentsJsonContext.Default.ActorStateDocument, nameof(ActorStateDocument.Version));
+        PinVersionPath(mappings, typeof(ActorEventStreamDocument), ActorDocumentsJsonContext.Default.ActorEventStreamDocument, nameof(ActorEventStreamDocument.Revision));
         return mappings;
     }
+
+
+    static void PinVersionPath(DocumentMappingRegistry mappings, Type documentType, JsonTypeInfo typeInfo, string propertyName)
+    {
+        var mapping = mappings.ResolveVersionMapping(documentType);
+        if (mapping is null)
+            return;
+
+        mapping.JsonPath = WrittenName(typeInfo, propertyName);
+    }
+
+
+    // The JSON name ActorDocumentsJsonContext gives a property - the name in the stored document
+    internal static string WrittenName(JsonTypeInfo typeInfo, string propertyName)
+        => typeInfo.Properties
+            .Where(p => p.AttributeProvider is System.Reflection.MemberInfo member && member.Name == propertyName)
+            .Select(p => p.Name)
+            .FirstOrDefault()
+            ?? typeInfo.Options.PropertyNamingPolicy?.ConvertName(propertyName)
+            ?? propertyName;
 }
 
 
