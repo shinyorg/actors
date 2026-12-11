@@ -12,6 +12,8 @@
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" />
     <PackageReference Include="Shiny.DocumentDb.Sqlite" />
+    <!-- a DocumentProviderBase store: strict about type info where the relational store is not -->
+    <PackageReference Include="Shiny.DocumentDb.LiteDb" />
     <!-- GeneratorTests drive the generator directly to check its diagnostics -->
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
     <!-- MeshTests: the real UniversalHubs host and client over an in-memory HTTP connection -->

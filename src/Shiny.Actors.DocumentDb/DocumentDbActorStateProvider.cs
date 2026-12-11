@@ -220,7 +220,12 @@ public sealed class DocumentDbActorReminderStore(IDocumentStore store) : IActorR
 
 
     public async ValueTask RemoveAsync(ActorReminder reminder, CancellationToken cancellationToken)
-        => await store.Remove<ActorReminderDocument>(Id(reminder), cancellationToken).ConfigureAwait(false);
+    {
+        // a typed query delete: Remove<T> takes no type info, so on most providers it resolves the document from the
+        // store's own options - which, on a store the app built, have never heard of the actor documents
+        var id = Id(reminder);
+        await store.Query(Info).Where(d => d.Id == id).ExecuteDelete(cancellationToken).ConfigureAwait(false);
+    }
 
 
     static string Id(ActorReminder reminder) => ActorDocumentIds.Join(reminder.ActorName, reminder.ActorId, reminder.Name);

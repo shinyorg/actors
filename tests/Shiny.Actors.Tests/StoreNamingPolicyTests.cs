@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Shiny.Actors.DocumentDb;
 using Shiny.DocumentDb;
+using Shiny.DocumentDb.LiteDb;
 using Shiny.DocumentDb.Sqlite;
 using static Shiny.Actors.Tests.TestHelpers;
 
@@ -36,6 +37,49 @@ public class StoreNamingPolicyTests : IDisposable
             },
             UseReflectionFallback = false
         }.MapActorDocuments());
+    }
+
+
+    // a DocumentProviderBase store, which resolves type info strictly where the relational store never looks it up
+    LiteDbDocumentStore StrictLiteDbStore()
+    {
+        var path = this.stores.NewLocation();
+        Directory.CreateDirectory(path);
+        return new LiteDbDocumentStore(new LiteDbDocumentStoreOptions
+        {
+            ConnectionString = $"Filename={Path.Combine(path, "actors.db")};Connection=direct",
+            // the app's own options: a resolver that has never heard of the actor documents
+            JsonSerializerOptions = new JsonSerializerOptions { TypeInfoResolver = TestJson.Default },
+            UseReflectionFallback = false
+        }.MapActorDocuments());
+    }
+
+
+    [Fact]
+    public async Task Reminders_Are_Removed_On_A_Strict_Store_Whose_Options_Do_Not_Know_Them()
+    {
+        using var store = this.StrictLiteDbStore();
+        await AssertReminderRemoved(store);
+    }
+
+
+    [Fact]
+    public async Task Reminders_Are_Removed_On_A_Camel_Case_Store()
+        => await AssertReminderRemoved(this.CamelCaseStore());
+
+
+    static async Task AssertReminderRemoved(IDocumentStore store)
+    {
+        var reminders = new DocumentDbActorReminderStore(store);
+        var keep = new ActorReminder("counter", "a", "keep", DateTimeOffset.UtcNow.AddMinutes(1), null);
+        var drop = new ActorReminder("counter", "a", "drop", DateTimeOffset.UtcNow.AddMinutes(1), TimeSpan.FromMinutes(5));
+
+        await reminders.SaveAsync(keep, Ct);
+        await reminders.SaveAsync(drop, Ct);
+        await reminders.RemoveAsync(drop, Ct);
+
+        var left = await reminders.GetAllAsync(Ct);
+        Assert.Equal("keep", Assert.Single(left).Name);
     }
 
 

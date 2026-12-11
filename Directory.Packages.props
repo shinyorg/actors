@@ -26,6 +26,7 @@
         <PackageVersion Include="Microsoft.Maui.Controls" Version="11.0.10" />
         <PackageVersion Include="Microsoft.Maui.DevFlow.Agent" Version="0.1.0-preview.16.26575.3" />
         <PackageVersion Include="Shiny.DocumentDb.IndexedDb" Version="15.0.0" />
+        <PackageVersion Include="Shiny.DocumentDb.LiteDb" Version="15.0.0" />
         <PackageVersion Include="Shiny.DocumentDb.Sqlite" Version="15.0.0" />
         <PackageVersion Include="Shiny.Hosting.Maui" Version="7.2.2" />
         <PackageVersion Include="Shiny.Net.HttpServer.Testing" Version="3.2.0" />
